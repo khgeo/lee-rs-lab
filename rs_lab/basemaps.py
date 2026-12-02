@@ -22,6 +22,25 @@ def _uri(url, zmax):
     return "type=xyz&url=%s&zmin=0&zmax=%d" % (enc, zmax)
 
 
+def _set_attribution(lyr, text):
+    """Layer attribution: QGIS ≥ 3.38 keeps it in serverProperties() (QgsMapLayer.setAttribution is
+    deprecated there); older QGIS has QgsMapLayer.setAttribution. The metadata rights are set too."""
+    sp = getattr(lyr, "serverProperties", None)
+    try:
+        if sp is not None and hasattr(sp(), "setAttribution"):
+            sp().setAttribution(text)
+        else:
+            lyr.setAttribution(text)
+    except Exception:  # noqa: BLE001
+        LOG.debug("attribution not set", exc_info=True)
+    try:
+        md = lyr.metadata()
+        md.setRights([text])
+        lyr.setMetadata(md)
+    except Exception:  # noqa: BLE001
+        LOG.debug("metadata rights not set", exc_info=True)
+
+
 def add_basemap(bid):
     """Add (or re-show) a basemap. Returns the layer or None."""
     bm = next((b for b in catalogue() if b["id"] == bid), None)
@@ -40,12 +59,7 @@ def add_basemap(bid):
     if not lyr.isValid():
         return None
     lyr.setCustomProperty("rslab_basemap", bid)
-    try:
-        lyr.setAttribution(bm.get("attribution", ""))
-    except Exception:  # noqa: BLE001  (older QGIS)
-        md = lyr.metadata()
-        md.setRights([bm.get("attribution", "")])
-        lyr.setMetadata(md)
+    _set_attribution(lyr, bm.get("attribution", ""))
     proj.addMapLayer(lyr, False)
     root.insertLayer(len(root.children()), lyr)     # bottom of the layer list
     return lyr

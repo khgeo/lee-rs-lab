@@ -42,6 +42,14 @@ class RasterInfo:
             r = catalog.role_from_desc(d)
             if r and r not in self.roles:
                 self.roles[r] = i
+        self.roles_guessed = False
+        if not self.roles:
+            try:
+                xml = (ds.GetMetadata("xml:VRT") or [""])[0] if path.lower().endswith(".vrt") else ""
+            except Exception:  # noqa: BLE001
+                xml = ""
+            self.roles = guess_roles(path, self.count, self.descs, xml, ds.GetRasterBand(1).DataType)
+            self.roles_guessed = bool(self.roles)
         ds = None
 
     @property
@@ -56,6 +64,51 @@ class RasterInfo:
 
     def label(self, i):
         return "%d: %s" % (i, self.descs[i - 1])
+
+
+LS89 = {1: "coastal", 2: "blue", 3: "green", 4: "red", 5: "nir", 6: "swir1", 7: "swir2"}
+LS457 = {1: "blue", 2: "green", 3: "red", 4: "nir", 5: "swir1", 6: "tir", 7: "swir2"}
+S2 = {"01": "coastal", "02": "blue", "03": "green", "04": "red", "05": "rededge1", "06": "rededge2",
+      "07": "rededge3", "08": "nir", "8A": "nir2", "11": "swir1", "12": "swir2"}
+
+
+def guess_roles(path, count, descs, vrt_xml="", dtype=None):
+    """Band roles for an image whose band names do not say red / nir … — e.g. a stack the user built with
+    QGIS Merge or Build Virtual Raster from single-band files. Uses, in order: Landsat / Sentinel-2 band numbers
+    in the band names or (VRT) in each band's source file name, the sensor in the file name with the band count,
+    then common band orders (4 bands = blue, green, red, nir; 3 bytes = red, green, blue)."""
+    import re
+    names = list(descs)
+    if vrt_xml:
+        for m in re.finditer(r'<VRTRasterBand[^>]*band="(\d+)"(.*?)</VRTRasterBand>', vrt_xml, re.S):
+            src = re.search(r"<SourceFilename[^>]*>([^<]+)<", m.group(2))
+            b = int(m.group(1))
+            if src and 1 <= b <= count:
+                names[b - 1] = names[b - 1] + " " + os.path.basename(src.group(1))
+    hint = (os.path.basename(path) + " " + " ".join(names)).upper()
+    landsat = LS89 if re.search(r"L[CO]0?[89]", hint) else LS457 if re.search(r"L[TE]0?[457]", hint) else None
+    roles = {}
+    for i, n in enumerate(names, 1):
+        u = n.upper()
+        m = re.search(r"(?<![A-Z0-9])B(0[1-9]|1[0-2]|8A)(?![0-9])", u)
+        if m and landsat is None and m.group(1) in S2:
+            roles.setdefault(S2[m.group(1)], i)
+            continue
+        m = re.search(r"(?:SR_|_)B(\d{1,2})(?![0-9A])", "_" + u)
+        if m and landsat is not None and int(m.group(1)) in landsat:
+            roles.setdefault(landsat[int(m.group(1))], i)
+    if len(roles) >= 3:
+        return roles
+    six = {"blue": 1, "green": 2, "red": 3, "nir": 4, "swir1": 5, "swir2": 6}
+    if landsat is LS89 and count == 7:                   # SR_B1 … SR_B7
+        return {v: k for k, v in LS89.items()}
+    if landsat is not None and count == 6:               # Landsat 8/9 B2–B7, Landsat 4–7 B1–B5, B7
+        return six
+    if count == 4:
+        return {"blue": 1, "green": 2, "red": 3, "nir": 4}
+    if count == 3 and dtype == gdal.GDT_Byte:
+        return {"red": 1, "green": 2, "blue": 3}
+    return {}
 
 
 def read_band(path, i, window=None):
@@ -219,11 +272,85 @@ def _label(v, span):
     return ("%.*f" % (dec, v)).rstrip("0").rstrip(".") if dec else "%.0f" % v
 
 
+# ColorBrewer / matplotlib stops, so ramps work even when the QGIS style library is missing or incomplete
+BUILTIN_RAMPS = {
+    "RdYlGn": "a50026 d73027 f46d43 fdae61 fee08b ffffbf d9ef8b a6d96a 66bd63 1a9850 006837",
+    "Spectral": "9e0142 d53e4f f46d43 fdae61 fee08b ffffbf e6f598 abdda4 66c2a5 3288bd 5e4fa2",
+    "RdYlBu": "a50026 d73027 f46d43 fdae61 fee090 ffffbf e0f3f8 abd9e9 74add1 4575b4 313695",
+    "RdBu": "67001f b2182b d6604d f4a582 fddbc7 f7f7f7 d1e5f0 92c5de 4393c3 2166ac 053061",
+    "BrBG": "543005 8c510a bf812d dfc27d f6e8c3 f5f5f5 c7eae5 80cdc1 35978f 01665e 003c30",
+    "PiYG": "8e0152 c51b7d de77ae f1b6da fde0ef f7f7f7 e6f5d0 b8e186 7fbc41 4d9221 276419",
+    "Blues": "f7fbff deebf7 c6dbef 9ecae1 6baed6 4292c6 2171b5 08519c 08306b",
+    "Greens": "f7fcf5 e5f5e0 c7e9c0 a1d99b 74c476 41ab5d 238b45 006d2c 00441b",
+    "Reds": "fff5f0 fee0d2 fcbba1 fc9272 fb6a4a ef3b2c cb181d a50f15 67000d",
+    "Oranges": "fff5eb fee6ce fdd0a2 fdae6b fd8d3c f16913 d94801 a63603 7f2704",
+    "Purples": "fcfbfd efedf5 dadaeb bcbddc 9e9ac8 807dba 6a51a3 54278f 3f007d",
+    "Greys": "ffffff f0f0f0 d9d9d9 bdbdbd 969696 737373 525252 252525 000000",
+    "YlOrRd": "ffffcc ffeda0 fed976 feb24c fd8d3c fc4e2a e31a1c bd0026 800026",
+    "YlOrBr": "ffffe5 fff7bc fee391 fec44f fe9929 ec7014 cc4c02 993404 662506",
+    "YlGn": "ffffe5 f7fcb9 d9f0a3 addd8e 78c679 41ab5d 238443 006837 004529",
+    "YlGnBu": "ffffd9 edf8b1 c7e9b4 7fcdbb 41b6c4 1d91c0 225ea8 253494 081d58",
+    "PuBu": "fff7fb ece7f2 d0d1e6 a6bddb 74a9cf 3690c0 0570b0 045a8d 023858",
+    "PuBuGn": "fff7fb ece2f0 d0d1e6 a6bddb 67a9cf 3690c0 02818a 016c59 014636",
+    "Viridis": "440154 482878 3e4989 31688e 26828e 1f9e89 35b779 6ece58 b5de2b fde725",
+    "Magma": "000004 180f3d 440f76 721f81 9e2f7f cd4071 f1605d fd9668 feca8d fcfdbf",
+    "Inferno": "000004 1b0c41 4a0c6b 781c6d a52c60 cf4446 ed6925 fb9b06 f7d13d fcffa4",
+    "Terrain": "333399 0294fa 24d36d b6f08a dbd085 92735e b8a19c ffffff",
+}
+
+
+def _gradient(colors):
+    from qgis.core import QgsGradientColorRamp, QgsGradientStop
+    from qgis.PyQt.QtGui import QColor
+    cs = [QColor(c) for c in colors]
+    cs = [c for c in cs if c.isValid()] or [QColor("#2b83ba"), QColor("#d7191c")]
+    if len(cs) == 1:
+        cs = cs * 2
+    n = len(cs) - 1
+    stops = [QgsGradientStop(i / float(n), cs[i]) for i in range(1, n)]
+    return QgsGradientColorRamp(cs[0], cs[-1], False, stops)
+
+
+def make_ramp(spec="Spectral"):
+    """A colour ramp from: a QGIS style name ("RdYlGn", "viridis"; "_r" = reversed), a built-in copy of the
+    common ColorBrewer / matplotlib ramps, or an Earth-Engine-style palette — a list or a comma-separated text of
+    colour names or hex codes ("blue,white,green", ["FF0000", "00FF00"], "#d7191c,#2b83ba"). Never returns None."""
+    import re
+    if isinstance(spec, (list, tuple)):
+        return _gradient([c if str(c).startswith("#") or not re.fullmatch(r"[0-9A-Fa-f]{6}", str(c)) else "#" + c
+                          for c in spec])
+    spec = str(spec or "Spectral").strip()
+    if "," in spec:
+        return make_ramp([c.strip() for c in spec.split(",") if c.strip()])
+    rev = spec.lower().endswith("_r")
+    name = spec[:-2] if rev else spec
+    rp = None
+    try:
+        from qgis.core import QgsStyle
+        st = QgsStyle.defaultStyle()
+        if st is not None:
+            real = next((n for n in st.colorRampNames() if n.lower() == name.lower()), None)
+            rp = st.colorRamp(real) if real else None
+    except Exception:  # noqa: BLE001
+        rp = None
+    if rp is None:
+        key = next((k for k in BUILTIN_RAMPS if k.lower() == name.lower()), None)
+        if key is None and re.fullmatch(r"#?[0-9A-Fa-f]{6}", name):
+            return _gradient(["#ffffff", name if name.startswith("#") else "#" + name])
+        rp = _gradient(["#" + c for c in BUILTIN_RAMPS[key or "Spectral"].split()])
+    if rev:
+        try:
+            rp.invert()
+        except Exception:  # noqa: BLE001
+            LOG.debug("ignored error", exc_info=True)
+    return rp
+
+
 def add_single_layer(path, name, ramp="RdYlGn", vmin=None, vmax=None, group=None, band=1, classes=9):
     """Pseudocolour layer. The colour-ramp items and their labels are built here (not by
     QgsColorRampShader.classifyColorRamp), with a guarded min/max."""
     from qgis.core import (QgsColorRampShader, QgsRasterLayer, QgsRasterShader,
-                           QgsSingleBandPseudoColorRenderer, QgsStyle)
+                           QgsSingleBandPseudoColorRenderer)
     lyr = QgsRasterLayer(path, name)
     if not lyr.isValid():
         return None
@@ -235,14 +362,7 @@ def add_single_layer(path, name, ramp="RdYlGn", vmin=None, vmax=None, group=None
         except Exception:  # noqa: BLE001
             vmin, vmax = 0, 1
     vmin, vmax = safe_range(vmin, vmax)
-    style = QgsStyle().defaultStyle()
-    rev = isinstance(ramp, str) and ramp.endswith("_r")          # "Spectral_r" = reversed ramp
-    rp = style.colorRamp(ramp[:-2] if rev else ramp) or style.colorRamp("Spectral")
-    if rev:
-        try:
-            rp.invert()
-        except Exception:  # noqa: BLE001
-            LOG.debug("ignored error", exc_info=True)
+    rp = make_ramp(ramp)
     span = vmax - vmin
     n = max(2, int(classes))
     items = []

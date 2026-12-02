@@ -336,9 +336,18 @@ def layer_info(lyr):
     try:
         if lyr.providerType() != "gdal":
             return None
-        return rio.RasterInfo(layer_path(lyr))
+        info = rio.RasterInfo(layer_path(lyr))
     except Exception:  # noqa: BLE001
         return None
+    try:                                  # roles corrected by the user in Spectral indices › Band roles
+        import json
+        fix = lyr.customProperty("rslab_roles")
+        if fix:
+            info.roles = {k: int(v) for k, v in json.loads(fix).items() if 1 <= int(v) <= info.count}
+            info.roles_guessed = False
+    except Exception:  # noqa: BLE001
+        LOG.debug("ignored error", exc_info=True)
+    return info
 
 
 # ============================================================ panel
@@ -735,6 +744,13 @@ class Panel(QWidget):
         self.aoi_layer = QgsMapLayerComboBox()
         self.aoi_layer.setFilters(layer_filter("polygon"))
         gl.addWidget(self.aoi_layer)
+        self.aoi_sel = QCheckBox(tr("Selected features only"))
+        self.aoi_sel.setObjectName("aoi_sel")
+        self.aoi_sel.setToolTip(tr("Use only the features selected on the map (Select Features tool or attribute "
+                                   "table); untick to use the whole layer."))
+        gl.addWidget(self.aoi_sel)
+        self._aoi_sel_lyr = None
+        self.aoi_layer.layerChanged.connect(self._watch_aoi_selection)
         self.admin_box = QWidget()
         al = QFormLayout(self.admin_box)
         al.setContentsMargins(0, 0, 0, 0)
@@ -986,6 +1002,9 @@ class Panel(QWidget):
     def on_aoi_src(self):
         k = self.aoi_src.currentData()
         self.aoi_layer.setVisible(k == "layer")
+        self.aoi_sel.setVisible(k == "layer")
+        if k == "layer":
+            self._watch_aoi_selection(self.aoi_layer.currentLayer())
         self.admin_box.setVisible(k == "admin")
         if k == "draw":
             if self.rect_tool is None:
@@ -1066,6 +1085,21 @@ class Panel(QWidget):
             self.session["aoi_admin"] = adm
         self._set_aoi_geom(g, QgsCoordinateReferenceSystem("EPSG:4326"), label or tr("AOI"),
                            keep_admin=True, add_layer=False)
+        if adm and adm.get("codes") is not None:
+            self._restore_codes = list(adm.get("codes") or [])
+            iso = adm.get("iso3")
+            if iso and iso != self.country()[0]:
+                i = next((k for k in range(self.cb_country.count())
+                          if (self.cb_country.itemData(k) or [None])[0] == iso), -1)
+                if i >= 0:
+                    self.cb_country.setCurrentIndex(i)
+            k = self.aoi_src.findData("admin")
+            if k >= 0 and self.aoi_src.currentIndex() != k:
+                self.aoi_src.setCurrentIndex(k)         # loads the boundaries, then _apply_restore_codes()
+            elif self.admin is not None:
+                self._apply_restore_codes()
+            else:
+                self.auto_load_admin()
         self.msg(tr("AOI restored from the project: %s") % (label or tr("AOI")), "ok")
 
     def apply_aoi_crs(self):
@@ -1096,7 +1130,14 @@ class Panel(QWidget):
             if lyr is None:
                 self.msg(tr("Choose a polygon layer."), "warn")
                 return
-            feats = lyr.selectedFeatures() or list(lyr.getFeatures())
+            if self.aoi_sel.isChecked():
+                feats = lyr.selectedFeatures()
+                if not feats:
+                    self.msg(tr("No features are selected. Select them on the map (Select Features tool) or in "
+                                "the attribute table, or untick 'Selected features only'."), "warn")
+                    return
+            else:
+                feats = list(lyr.getFeatures())
             if not feats:
                 self.msg(tr("The layer has no features."), "warn")
                 return
@@ -1107,6 +1148,29 @@ class Panel(QWidget):
             self._set_aoi_geom(g, lyr.crs(), "%s (%d)" % (lyr.name(), len(feats)))
         else:
             self.admin_aoi()
+
+    def _watch_aoi_selection(self, lyr=None):
+        """Follow the selection of the AOI layer: show how many features are selected and tick
+        'Selected features only' when the user selects some."""
+        old = getattr(self, "_aoi_sel_lyr", None)
+        if old is not None:
+            try:
+                old.selectionChanged.disconnect(self._on_aoi_selection)
+            except (TypeError, RuntimeError):
+                LOG.debug("ignored error", exc_info=True)
+        self._aoi_sel_lyr = lyr if isinstance(lyr, QgsVectorLayer) else None
+        if self._aoi_sel_lyr is not None:
+            self._aoi_sel_lyr.selectionChanged.connect(self._on_aoi_selection)
+        self._on_aoi_selection()
+
+    def _on_aoi_selection(self, *_):
+        try:
+            lyr = self._aoi_sel_lyr
+            n = lyr.selectedFeatureCount() if lyr is not None else 0
+            self.aoi_sel.setText(tr("Selected features only") + (" (%d)" % n if lyr is not None else ""))
+            self.aoi_sel.setChecked(n > 0)
+        except RuntimeError:
+            self._aoi_sel_lyr = None
 
     def zoom_aoi(self):
         if self.aoi_geom is None:
@@ -1139,6 +1203,8 @@ class Panel(QWidget):
                 self.admin_lab.setText("<small>%s<br>%s</small>" % (t.backend.name, t.backend.describe()))
                 self.msg(tr("Boundaries loaded from %s") % t.backend.name, "ok")
                 self.fill_prov()
+                self._apply_restore_codes()
+                self._load_khmer_names(t.backend)
             else:
                 self.msg(tr("Could not load boundaries: %s") % "; ".join(t.errors)[:600], "err")
         t.taskCompleted.connect(lambda: done(True))
@@ -1147,6 +1213,41 @@ class Panel(QWidget):
         from qgis.core import QgsApplication
         QgsApplication.taskManager().addTask(t)
         self.msg(tr("Loading boundaries…"))
+
+    def _load_khmer_names(self, backend):
+        """The boundary files have no Khmer names: fetch them once from OpenStreetMap in the background,
+        then rename the Province / District / Commune items in place (selections are kept)."""
+        try:
+            if not backend.needs_khmer():
+                return
+        except Exception:  # noqa: BLE001
+            return
+        t = aoimod.KhmerNamesTask(backend)
+
+        def done(ok):
+            try:
+                if not ok or self.admin is not backend:
+                    if t.error:
+                        LOG.info(t.error)
+                    return
+                for lev, cb in ((1, self.cb_prov), (2, self.cb_dist), (3, self.cb_comm)):
+                    if not backend.has_level(lev):
+                        continue
+                    km = {r["code"]: r["km"] for r in backend.records(lev)}
+                    for i in range(cb.count()):
+                        d = cb.itemData(i)
+                        if isinstance(d, list) and km.get(d[0]):
+                            d = [d[0], d[1], km[d[0]]]
+                            cb.setItemData(i, d)
+                            cb.setItemText(i, self._unit_text(d[1], d[2]))
+                self.msg(tr("Khmer names of administrative units added from OpenStreetMap."), "ok")
+            except RuntimeError:          # panel rebuilt meanwhile
+                return
+        t.taskCompleted.connect(lambda: done(True))
+        t.taskTerminated.connect(lambda: done(False))
+        tasks._live.append(t)
+        from qgis.core import QgsApplication
+        QgsApplication.taskManager().addTask(t)
 
     def country(self):
         d = self.cb_country.currentData() or ["KHM", "Cambodia"]
@@ -1169,6 +1270,7 @@ class Panel(QWidget):
         if self.admin is not None and getattr(self.admin, "iso3", "KHM") == self.country()[0]:
             if self.cb_prov.count() == 0:
                 self.fill_prov()
+            self._apply_restore_codes()
             return
         self.load_admin()
 
@@ -1206,6 +1308,31 @@ class Panel(QWidget):
             self.msg(str(e), "err")
             return
         self.on_prov()
+
+    def _apply_restore_codes(self):
+        """Select the saved province → district → commune in the boxes (after reopening a project);
+        the AOI geometry itself is already restored, so nothing is recomputed."""
+        codes = getattr(self, "_restore_codes", None)
+        if not codes or self.admin is None:
+            self._restore_codes = None
+            return
+        self._restore_codes = None
+        if self.cb_prov.count() == 0:
+            self.fill_prov()
+        for cb, code, nxt in ((self.cb_prov, codes[0] if len(codes) > 0 else None, self.on_prov),
+                              (self.cb_dist, codes[1] if len(codes) > 1 else None, self.on_dist),
+                              (self.cb_comm, codes[2] if len(codes) > 2 else None, None)):
+            if code is None:
+                break
+            i = next((k for k in range(cb.count()) if isinstance(cb.itemData(k), list)
+                      and str(cb.itemData(k)[0]) == str(code)), -1)
+            if i < 0:
+                break
+            cb.blockSignals(True)
+            cb.setCurrentIndex(i)
+            cb.blockSignals(False)
+            if nxt:
+                nxt()
 
     def on_prov(self):
         p = self._code(self.cb_prov)
@@ -1250,7 +1377,16 @@ class Panel(QWidget):
         ckm = next((c.get("km", "") for c in aoimod.countries() if c["iso3"] == iso3), "")
         en = ", ".join([d[1] for d in reversed(chain)] + ([] if chain else [cname]))
         km = ", ".join([d[2] for d in reversed(chain) if d[2]] + ([] if chain or not ckm else [ckm]))
-        self.session["aoi_admin"] = dict(level=level, en=en, km=km, codes=[d[0] for d in chain])
+        units, ptype, pen = [], "", ""
+        for lev, d in enumerate(chain, 1):
+            try:
+                kt = self.admin.km_type(lev, d[0], d[1], pen, ptype)
+            except Exception:  # noqa: BLE001
+                kt = aoimod.guess_km_type(lev, d[0], d[1], pen, ptype)
+            units.append(dict(level=lev, code=d[0], en=d[1], km=d[2], kmt=kt))
+            ptype, pen = kt, d[1]
+        self.session["aoi_admin"] = dict(level=level, en=en, km=km, codes=[d[0] for d in chain], units=units,
+                                         iso3=iso3, country=cname, country_km=ckm)
         lab = km if (language() == "km" and km) else en
         self._set_aoi_geom(g, QgsCoordinateReferenceSystem("EPSG:4326"), lab, keep_admin=True)
         self.zoom_aoi()
@@ -1709,6 +1845,13 @@ class Panel(QWidget):
         if self.preset.count() > 1:
             self.preset.setCurrentIndex(1)
             self.on_preset()
+        if info and getattr(info, "roles_guessed", False):
+            self.msg(tr("Band names do not say which band is red, NIR…; roles were guessed (%s). Check or "
+                        "correct them in 2 Enhance › Spectral indices › Band roles.") %
+                     ", ".join("%s=%d" % (r, b) for r, b in sorted(info.roles.items(), key=lambda x: x[1])), "warn")
+        elif info and not info.roles:
+            self.msg(tr("No band roles found, so only Custom combinations are possible. Set the roles in "
+                        "2 Enhance › Spectral indices › Band roles to get natural colour and other presets."), "warn")
 
     def on_preset(self):
         d = self.preset.currentData()
@@ -1872,10 +2015,192 @@ class Panel(QWidget):
         lay.addLayout(row(btn(tr("Compute indices"), self.run_indices, primary=True), "stretch"))
         self.idx_res = table([tr("Index"), "Min", "Max", tr("Mean"), "P2", "P98", "Otsu"], 110, hidden=True)
         lay.addWidget(self.idx_res)
+        # ---- feature stack: original bands + indices (+ other layers) as ONE image for classification
+        sub(lay, tr("Feature stack for classification"))
+        lay.addWidget(QLabel("<small>%s</small>" % tr(
+            "Adds the indices ticked above to the image bands, in one new image — plus, if you want, texture, other "
+            "dates, Sentinel-1 and terrain. Classifiers then see greenness, water, pattern and seasonal change "
+            "directly. Random Forest gains most; for Maximum Likelihood keep the list short.")))
+        self.fs_tex = QCheckBox(tr("Texture (GLCM contrast, dissimilarity, homogeneity, local std.) of band"))
+        self.fs_tex.setObjectName("fs_tex")
+        self.fs_tex.setToolTip(tr("Separates orchards, plantations and villages from crops and bare soil by "
+                                  "their pattern, not their colour."))
+        self.fs_tex_band = self.band_combo("fs_tex_band")
+        self.fs_tex_win = QSpinBox()
+        self.fs_tex_win.setObjectName("fs_tex_win")
+        self.fs_tex_win.setRange(3, 15)
+        self.fs_tex_win.setSingleStep(2)
+        self.fs_tex_win.setValue(5)
+        self.fs_tex_win.setPrefix(tr("window") + " ")
+        lay.addWidget(self.fs_tex)
+        lay.addLayout(row(self.fs_tex_band, self.fs_tex_win, "stretch"))
+        lay.addWidget(QLabel(tr("Other dates of the same area (their indices and ΔNDVI are added):")))
+        self.fs_dates = checklist(60)
+        self.fs_dates.setObjectName("fs_dates")
+        self.fs_dates.setToolTip(tr("e.g. a dry-season and a wet-season image: rice, other crops and forest "
+                                    "change differently through the year."))
+        lay.addWidget(self.fs_dates)
+        lay.addWidget(QLabel(tr("Other layers (Sentinel-1, DEM, filters…):")))
+        self.fs_extra = checklist(60)
+        self.fs_extra.setObjectName("fs_extra")
+        self.fs_extra.setToolTip(tr("Resampled to the image grid. Sentinel-1 adds VV, VH, VH−VV and RVI; "
+                                    "a DEM adds elevation and slope."))
+        lay.addWidget(self.fs_extra)
+        self.fs_slope = QCheckBox(tr("Add slope for DEM layers"))
+        self.fs_slope.setObjectName("fs_slope")
+        self.fs_slope.setChecked(True)
+        lay.addWidget(self.fs_slope)
+        self.fs_sum = QLabel()
+        self.fs_sum.setWordWrap(True)
+        lay.addWidget(self.fs_sum)
+        lay.addLayout(row(btn(tr("Build feature stack"), self.run_feature_stack, primary=True),
+                          btn("↻", self.fill_fs_extra, tip=tr("Refresh the layer list")), "stretch"))
+        for lw in (self.fs_extra, self.fs_dates, self.idx_list):
+            lw.itemChanged.connect(self.fs_summary)
+        self.fs_tex.toggled.connect(self.fs_summary)
+        self.fs_tex_band.currentIndexChanged.connect(self.fs_summary)
+        self.cx_expr.textChanged.connect(self.fs_summary)
+        prj = QgsProject.instance()
+        prj.layersAdded.connect(self._on_layers_added)
+        prj.layersRemoved.connect(self._fs_refresh_soon)
         self.i_raster.layerChanged.connect(self.on_i_raster)
         self.on_i_raster(self.i_raster.currentLayer())
 
+    def fill_fs_extra(self):
+        """Raster layers that can be added to a feature stack (not the image itself)."""
+        try:
+            from qgis.core import QgsRasterLayer
+            cur = self.i_raster.currentLayer()
+            was_x, was_d = set(checked_data(self.fs_extra)), set(checked_data(self.fs_dates))
+            self.fs_extra.blockSignals(True)
+            self.fs_dates.blockSignals(True)
+            self.fs_extra.clear()
+            self.fs_dates.clear()
+            self.fill_bands(cur, [self.fs_tex_band], [layer_info(cur).roles.get("nir")] if layer_info(cur) else None)
+            for lyr in QgsProject.instance().mapLayers().values():
+                if not isinstance(lyr, QgsRasterLayer) or lyr is cur or not layer_path(lyr):
+                    continue
+                if lyr.customProperty("rslab_key") in ("Classification", "Sieved map", "Clusters", "Change",
+                                                       "From–to change", "Labelled clusters", "Land cover", "Otsu mask"):
+                    continue                     # class maps are not features
+                if lyr.providerType() != "gdal":
+                    continue
+                inf = layer_info(lyr)
+                if inf is not None and "red" in inf.roles and "nir" in inf.roles:
+                    add_check(self.fs_dates, lyr.name(), lyr.id(), on=lyr.id() in was_d)
+                add_check(self.fs_extra, "%s (%d)" % (lyr.name(), lyr.bandCount()), lyr.id(), on=lyr.id() in was_x)
+            self.fs_extra.blockSignals(False)
+            self.fs_dates.blockSignals(False)
+            self.fs_summary()
+        except RuntimeError:
+            return
+
+    def _newest_added(self):
+        ids, self._added_ids = getattr(self, "_added_ids", []), []
+        for lid in reversed(ids):
+            lyr = QgsProject.instance().mapLayer(lid)
+            if lyr is not None and lyr.customProperty("rslab_key") in self.LANDUSE_KEYS:
+                return lyr
+        return None
+
+    def _on_layers_added(self, layers):
+        try:
+            self._added_ids = getattr(self, "_added_ids", []) + [lyr.id() for lyr in layers]
+        except RuntimeError:
+            return
+        self._fs_refresh_soon()
+
+    def _fs_refresh_soon(self, *_):
+        """Layers were added / removed in the project: refresh the feature-stack lists (once, shortly after)."""
+        try:
+            if not hasattr(self, "_fs_timer"):
+                from qgis.PyQt.QtCore import QTimer
+                self._fs_timer = QTimer(self)
+                self._fs_timer.setSingleShot(True)
+                self._fs_timer.setInterval(400)
+                self._fs_timer.timeout.connect(self.fill_fs_extra)
+                self._fs_timer.timeout.connect(lambda: self.pick_layout_layer(prefer=self._newest_added()))
+            self._fs_timer.start()
+        except RuntimeError:
+            return
+
+    def _fs_parts(self):
+        def names(lw):
+            return [lw.item(i).text().rsplit(" (", 1)[0] for i in range(lw.count())
+                    if lw.item(i).checkState() == CHECKED]
+        parts = []
+        idx = checked_data(self.idx_list) + ([self.cx_name.text().strip() or "custom"]
+                                             if self.cx_expr.text().strip() else [])
+        if idx:
+            parts.append(tr("indices") + ": " + ", ".join(idx))
+        if self.fs_tex.isChecked():
+            parts.append(tr("texture") + ": " + self.fs_tex_band.currentText().split("|")[0].strip())
+        if names(self.fs_dates):
+            parts.append(tr("dates") + ": " + ", ".join(names(self.fs_dates)))
+        if names(self.fs_extra):
+            parts.append(tr("layers") + ": " + ", ".join(names(self.fs_extra)))
+        return parts
+
+    def fs_summary(self, *_):
+        try:
+            parts = self._fs_parts()
+            self.fs_sum.setText("<small><b>%s</b> %s</small>" % (
+                tr("Will add:"), " · ".join(parts) if parts else tr("nothing ticked yet")))
+        except (RuntimeError, AttributeError):
+            return
+
+    def run_feature_stack(self):
+        lyr = self.i_raster.currentLayer()
+        if lyr is None or not layer_info(lyr):
+            self.msg(tr("Choose an image."), "warn")
+            return
+        names = checked_data(self.idx_list)
+        custom = (self.cx_name.text().strip(), self.cx_expr.text().strip()) if self.cx_expr.text().strip() else None
+        sc, off = (self.i_scale.value(), self.i_off.value()) if self.do_scale.isChecked() else (1.0, 0.0)
+        def picked(lw):
+            out = []
+            for lid in checked_data(lw):
+                x = QgsProject.instance().mapLayer(lid)
+                if x is not None and layer_path(x):
+                    out.append((layer_path(x), re.sub(r"[|()]", "-", x.name())[:30]))
+            return out
+        extras, dates = picked(self.fs_extra), picked(self.fs_dates)
+        texture = (self.fs_tex_band.currentData(), self.fs_tex_win.value()) if self.fs_tex.isChecked() else None
+        if not names and not custom and not extras and not dates and not texture:
+            self.msg(tr("Tick at least one index, texture, date or layer to add."), "warn")
+            return
+        base = re.sub(r"[^\w\-]+", "_", lyr.name())[:40] or "image"
+
+        def done(ok, res, err):
+            if not ok or not res:
+                self.msg(err or tr("cancelled"), "err")
+                return
+            info = rio.RasterInfo(res["path"])
+            rgb = [info.roles.get(r, 1) for r in ("nir", "red", "green")] if "nir" in info.roles else [1, 1, 1]
+            new = rio.add_rgb_layer(res["path"], self.name("Feature stack") + " — " + lyr.name(), rgb, "clip",
+                                    tr(GROUP))
+            if new is None:
+                self.msg(tr("Could not open %s") % res["path"], "err")
+                return
+            self.tag(new, "Feature stack", " — " + lyr.name())
+            for cb in (self.s_raster, self.u_raster):
+                cb.setLayer(new)
+            self.fill_band_list(new, self.s_bands)
+            self.fill_band_list(new, self.u_bands)
+            added = res["added"]
+            t = tr("Feature stack ready: %d image bands + %d added (%s). It is selected for classification.") % (
+                res["n_orig"], len(added), ", ".join(added))
+            if res["skipped"]:
+                t += " " + tr("Skipped (band missing): %s") % "; ".join(res["skipped"])
+            if self.s_raster2.currentLayer() is not None:
+                t += " " + tr("For the second date, build a stack of that image with the same options.")
+            self.msg(t, "ok")
+        self._task(tr("Building feature stack"), procs.stack_features,
+                   (layer_path(lyr), self.roles_from_table(), names, self.out_dir(), custom, sc, off, extras,
+                    "stack_" + base, texture, dates, self.fs_slope.isChecked()), on_done=done)
+
     def on_i_raster(self, lyr):
+        self.fill_fs_extra()
         self.role_table.setRowCount(0)
         info = layer_info(lyr)
         if info is None:
@@ -1890,11 +2215,22 @@ class Panel(QWidget):
                 cb.addItem(info.label(b), b)
             if role in info.roles:
                 cb.setCurrentIndex(info.roles[role])
+            cb.currentIndexChanged.connect(self._save_roles)
             self.role_table.setCellWidget(i, 1, cb)
         prod = info.meta.get("RSLAB_PRODUCT", "")
         self.do_scale.setChecked(prod == "raw")
         self.i_scale.setValue(float(info.meta.get("RSLAB_SCALE", 1.0)))
         self.i_off.setValue(float(info.meta.get("RSLAB_OFFSET", 0.0)))
+
+    def _save_roles(self, *_):
+        """Keep the roles chosen in the table on the layer (saved in the project) and use them everywhere."""
+        import json
+        lyr = self.i_raster.currentLayer()
+        if lyr is None:
+            return
+        lyr.setCustomProperty("rslab_roles", json.dumps(self.roles_from_table()))
+        if self.c_raster.currentLayer() is lyr:
+            self.on_c_raster(lyr)
 
     def roles_from_table(self):
         out = {}
@@ -2167,6 +2503,7 @@ class Panel(QWidget):
             res["image"], res["band_idx"] = layer_path(lyr), list(bands)
             res["ids"] = list(range(1, res["k"] + 1))
             self.session["unsupervised"] = res
+            res["src_layer"] = lyr.id() if lyr is not None else None
             self.render_unsup()
             self.style_clusters()
             self.msg(tr("%d clusters.") % res["k"], "ok")
@@ -2401,8 +2738,10 @@ class Panel(QWidget):
         out = res["path"][:-4] + "_labelled.tif"
         rio.write_array(out, lut[a].astype("uint8"), info, gdal.GDT_Byte, 0)
         cl = [c for c in self.classes() if c[0] in set(mapping.values())]  # English keys, shown translated
-        l2 = rio.add_class_layer(out, self.name("Labelled clusters"), cl, tr(GROUP))
-        self.tag(l2, "Labelled clusters")
+        src = QgsProject.instance().mapLayer(res.get("src_layer") or "") or self.u_raster.currentLayer()
+        sfx = " %d" % self._map_year(src)
+        l2 = rio.add_class_layer(out, self.name("Land cover", sfx), cl, tr(GROUP))
+        self.tag(l2, "Land cover", sfx)
         a2 = lut[a]
         res["areas"] = procs.R.class_areas(a2, info.pixel_area)
         res["labelled"] = out
@@ -2650,7 +2989,7 @@ class Panel(QWidget):
     def on_clf(self):
         k = self.clf.currentData()
         lab, val, en = {"maxlik": (tr("Min. probability (0 = classify all)"), 0.0, True),
-                        "mindist": (tr("Max. distance (0 = none)"), 0.0, True),
+                        "mindist": (tr("Max. distance, std. dev. (0 = none)"), 0.0, True),
                         "sam": (tr("Max. angle, radians (0 = none)"), 0.0, True),
                         "para": (tr("Box size (± n std. dev.)"), 2.0, True),
                         "rf": (tr("Number of trees"), 200, True), "svm": (tr("C (regularisation)"), 10.0, True),
@@ -3253,6 +3592,7 @@ class Panel(QWidget):
         return vl, fld
 
     def lb_reset(self):
+        self._lb_clear_marker()
         self.lb_i = -1
         self._lb_fids = []
         vl, _ = self._lb_layer()
@@ -3350,7 +3690,17 @@ class Panel(QWidget):
                 self.canvas.zoomScale(3000)
             self.canvas.refresh()
 
+    def _lb_clear_marker(self):
+        m, self.lb_marker = getattr(self, "lb_marker", None), None
+        if m is not None:
+            try:
+                self.canvas.scene().removeItem(m)
+                self.canvas.refresh()
+            except RuntimeError:
+                LOG.debug("ignored error", exc_info=True)
+
     def run_accuracy(self):
+        self._lb_clear_marker()                     # labelling is finished: remove the pink circle
         lyr, ref, fld = self.a_class.currentLayer(), self.a_ref.currentLayer(), self.a_field.currentField()
         if lyr is None or ref is None or not fld:
             self.msg(tr("Choose the classified map, reference layer and field."), "warn")
@@ -3540,6 +3890,50 @@ class Panel(QWidget):
         self.lo_acc.setChecked(True)
         f.addRow(self.lo_acc)
         lay.addLayout(row(btn(tr("Create map layout"), self.make_layout, primary=True), "stretch"))
+        self.pick_layout_layer(force=True)
+
+    def _layout_layers(self, main):
+        """Layers the printed map needs, top to bottom: the AOI outline, the main map, one basemap (the
+        top visible web / satellite layer). Indices, stacks, training layers and the rest are left out."""
+        root = QgsProject.instance().layerTreeRoot()
+        out = []
+        aoi_l = next((n.layer() for n in root.findLayers() if n.layer() is not None and n.isVisible()
+                      and (n.layer().customProperty("rslab_aoi") or n.layer().customProperty("rslab_key") == "AOI")),
+                     None)
+        if aoi_l is not None:
+            out.append(aoi_l)
+        if main is not None:
+            out.append(main)
+        base = next((n.layer() for n in root.findLayers() if n.layer() is not None and n.isVisible()
+                     and (n.layer().customProperty("rslab_basemap") or n.layer().providerType() in ("wms", "xyz"))),
+                    None)
+        if base is not None:
+            out.append(base)
+        return out
+
+    def _landuse_layers(self):
+        """Land-cover / classified maps in Layers-panel order (top first = usually the newest)."""
+        out = []
+        for node in QgsProject.instance().layerTreeRoot().findLayers():
+            lyr = node.layer()
+            if lyr is not None and lyr.customProperty("rslab_key") in self.LANDUSE_KEYS:
+                out.append(lyr)
+        return out
+
+    def pick_layout_layer(self, force=False, prefer=None):
+        """Select the land-cover map in 'Main layer (legend)': the newly made one, or the top one."""
+        try:
+            cur = self.lo_layer.currentLayer()
+            if prefer is not None and prefer.customProperty("rslab_key") in self.LANDUSE_KEYS:
+                self.lo_layer.setLayer(prefer)
+                return
+            if not force and cur is not None and cur.customProperty("rslab_key") in self.LANDUSE_KEYS:
+                return
+            lu = self._landuse_layers()
+            if lu:
+                self.lo_layer.setLayer(lu[0])
+        except RuntimeError:
+            return
 
     def make_layout(self):
         from qgis.core import (Qgis, QgsApplication, QgsLayoutItemLabel, QgsLayoutItemLegend, QgsLayoutItemMap,
@@ -3555,10 +3949,9 @@ class Panel(QWidget):
             KM = EA((Qgis, "DistanceUnit.Kilometers"), (QgsUnitTypes, "DistanceUnit.DistanceKilometers"))
         proj = QgsProject.instance()
         lyr = self.lo_layer.currentLayer()
-        title = self.lo_title.text().strip() or (lyr.name() if lyr else tr("Map"))
-        aoi = self.session.get("aoi_label", "")
-        if aoi and aoi not in title:
-            title += " — " + aoi
+        title = self.lo_title.text().strip()
+        if not title:
+            title = self._auto_map_title(lyr)
         mgr = proj.layoutManager()
         name = "LEE RS Lab — " + title
         old = mgr.layoutByName(name)
@@ -3575,8 +3968,17 @@ class Panel(QWidget):
         mgr.addLayout(L)
         m = 8.0
         side = 0.0 if portrait else 72.0             # right column for legend + notes (landscape)
-        foot = 62.0 if portrait else 22.0
-        mw, mh = W - 2 * m - side, H - 26 - foot
+        n_cls = 8
+        if lyr is not None:
+            try:
+                n_cls = max(1, len(lyr.legendSymbologyItems()) - 1)     # minus 'Unclassified'
+            except Exception:  # noqa: BLE001
+                n_cls = 8
+        LEG_ROW, LEG_HEAD = 5.0, 15.0                 # legend row height / title + layer name (mm), see _style_legend
+        foot = max(62.0, 24.0 + LEG_HEAD + n_cls * LEG_ROW + 6) if portrait else 22.0
+        ga = 7.0                                     # room for the grid frame + coordinate numbers
+        mx, my = m + ga, 22.0 + ga - 2
+        mw, mh = W - 2 * m - side - 2 * ga, H - 26 - foot - 2 * ga
         # title
         t = QgsLayoutItemLabel(L)
         t.setText(title)
@@ -3587,8 +3989,14 @@ class Panel(QWidget):
         # map
         mp = QgsLayoutItemMap(L)
         mp.setFrameEnabled(True)
+        mp.setId("Map 1")
+        keep = self._layout_layers(lyr)
+        if keep:                       # fixed layer set: the map does not change when the canvas changes
+            mp.setLayers(keep)
+            mp.setKeepLayerSet(True)
+            mp.setKeepLayerStyles(False)
         L.addLayoutItem(mp)
-        mp.attemptMove(QgsLayoutPoint(m, 22, MM))
+        mp.attemptMove(QgsLayoutPoint(mx, my, MM))
         mp.attemptResize(QgsLayoutSize(mw, mh, MM))
         crs = self.canvas.mapSettings().destinationCrs()
         mp.setCrs(crs)
@@ -3604,6 +4012,13 @@ class Panel(QWidget):
         ext = QgsRectangle(ext)
         ext.scale(1.05)
         mp.zoomToExtent(ext)
+        # round scale: 31 234 → 32 000, 312 345 → 320 000 (rounded up, so the whole AOI still fits)
+        sc = mp.scale()
+        if sc > 0:
+            unit = 10 ** max(0, math.floor(math.log10(sc)) - 1)
+            nice = math.ceil(sc / unit - 1e-9) * unit
+            mp.setScale(nice)
+        self._map_grid(mp, crs)
         # north arrow
         svg = ""
         for d in QgsApplication.svgPaths():
@@ -3615,7 +4030,12 @@ class Panel(QWidget):
             na.setPicturePath(svg)
             L.addLayoutItem(na)
             na.attemptResize(QgsLayoutSize(12, 16, MM))
-            na.attemptMove(QgsLayoutPoint(m + mw - 16, 26, MM))
+            na.attemptMove(QgsLayoutPoint(mx + mw - 16, my + 4, MM))
+            try:
+                na.setLinkedMap(mp)                        # rotates with the map, stays true north
+                na.setNorthMode(E(QgsLayoutItemPicture, "NorthMode.TrueNorth"))
+            except Exception:  # noqa: BLE001
+                LOG.debug("ignored error", exc_info=True)
         # scale bar
         sb = QgsLayoutItemScaleBar(L)
         sb.setStyle("Single Box")
@@ -3625,13 +4045,10 @@ class Panel(QWidget):
         sb.applyDefaultSize(KM)
         sb.setUnits(KM)
         sb.setUnitLabel("km")
-        sb.setMapUnitsPerScaleBarUnit(1000.0)
-        try:
-            width_km = mp.extent().width() / 1000.0
-            if mp.crs().isGeographic():                 # degrees → km (≈111.32 km per degree)
-                width_km = mp.extent().width() * 111.32
-        except Exception:  # noqa: BLE001
-            width_km = 10.0
+        # Units = kilometres already converts metres → km; the "label unit multiplier" must stay 1
+        # (1000 made a 10 km bar read "0.01 km").
+        sb.setMapUnitsPerScaleBarUnit(1.0)
+        width_km = mw * mp.scale() / 1e6 if mp.scale() > 0 else 10.0     # map width on the ground
         raw = max(width_km / 8.0, 0.001)            # 2 segments ≈ a quarter of the map width
         mag = 10 ** math.floor(math.log10(raw))
         step = next(f * mag for f in (1, 2, 5, 10) if f * mag >= raw)
@@ -3652,7 +4069,15 @@ class Panel(QWidget):
             LOG.debug("ignored error", exc_info=True)
         sb.update()
         L.addLayoutItem(sb)
-        sb.attemptMove(QgsLayoutPoint(m, 22 + mh + 3, MM))
+        sb.attemptMove(QgsLayoutPoint(mx, my + mh + ga + 1, MM))
+        # numeric scale, live from the map (stays right if the scale is changed in the designer)
+        st = QgsLayoutItemLabel(L)
+        st.setText("%s [%% '1:' || regexp_replace(format_number(round(map_get(item_variables('Map 1'), "
+                   "'map_scale')), 0), '[,.\u00a0\u202f]', ' ') %%]" % tr("Scale"))
+        label_font(st, "Arial", 8)
+        L.addLayoutItem(st)
+        st.attemptMove(QgsLayoutPoint(mx, my + mh + ga + 11, MM))
+        st.attemptResize(QgsLayoutSize(70, 5, MM))
         # legend
         lg = QgsLayoutItemLegend(L)
         lg.setTitle(tr("Legend"))
@@ -3661,16 +4086,30 @@ class Panel(QWidget):
             lg.setAutoUpdateModel(False)
             root = lg.model().rootGroup()
             root.clear()
-            root.addLayer(lyr)
+            nl = root.addLayer(lyr)
+            self._clean_legend(lg, nl)
+        self._style_legend(lg)
         L.addLayoutItem(lg)
-        lg.attemptMove(QgsLayoutPoint(W - m - side + 4 if not portrait else m, 22 if not portrait else 22 + mh + 14, MM))
+        lg.attemptMove(QgsLayoutPoint(W - m - side + 4 if not portrait else m, 22 if not portrait else my + mh + ga + 18, MM))
+        # locator map: right column under the legend (landscape) when there is room, else the map's lower-right corner
+        slot = None
+        if not portrait:
+            try:
+                rows = len(lg.model().layerLegendNodes(lg.model().rootGroup().findLayers()[0])) if lyr else n_cls
+            except Exception:  # noqa: BLE001
+                rows = n_cls
+            top = 22 + LEG_HEAD + rows * LEG_ROW + 6
+            if H - 62 - top >= 26:
+                slot = (W - m - side + 4, top, side - 8, H - 62 - top)
+        self._inset_map(L, mp, crs, mx, my, mw, mh, MM, slot)
         # notes: sources, accuracy, CRS, date
         import datetime
         notes = []
         acc = self.session.get("accuracy")
         if self.lo_acc.isChecked() and acc:
             notes.append(tr("Overall accuracy %.1f%%, kappa %.3f (n = %d)") % (100 * acc["oa"], acc["kappa"], acc["n"]))
-        notes.append("CRS: %s" % crs.authid())
+        notes.append("%s: %s (%s)" % (tr("Projection"), crs.description(), crs.authid()))
+        notes.append(tr("Grid: map coordinates (%s)") % (tr("degrees") if crs.isGeographic() else tr("metres")))
         srcs = self.session.get("sources", [])
         if srcs:
             notes.append(tr("Data sources") + ": " + "; ".join(srcs[:4]))
@@ -3680,13 +4119,269 @@ class Panel(QWidget):
         label_font(nt, "Arial", 7)
         L.addLayoutItem(nt)
         if portrait:
-            nt.attemptMove(QgsLayoutPoint(W / 2, 22 + mh + 14, MM))
+            nt.attemptMove(QgsLayoutPoint(W / 2, my + mh + ga + 18, MM))
             nt.attemptResize(QgsLayoutSize(W / 2 - m, 40, MM))
         else:
             nt.attemptMove(QgsLayoutPoint(W - m - side + 4, H - 60, MM))
             nt.attemptResize(QgsLayoutSize(side - 4, 52, MM))
         self.iface.openLayoutDesigner(L)
         self.msg(tr("Layout '%s' created.") % name, "ok")
+
+    LANDUSE_KEYS = ("Classification", "Sieved map", "Labelled clusters", "Land cover")
+
+    @staticmethod
+    def _style_legend(lg):
+        """Compact legend: title 11 pt bold, layer name 9 pt, classes 8.5 pt, 6 × 4 mm swatches."""
+        try:
+            from qgis.core import QgsLegendStyle, QgsTextFormat
+            from qgis.PyQt.QtGui import QFont
+            lg.setSymbolWidth(6)
+            lg.setSymbolHeight(4)
+            for st, size, bold in ((E(QgsLegendStyle, "Style.Title"), 11, True),
+                                   (E(QgsLegendStyle, "Style.Group"), 9, True),
+                                   (E(QgsLegendStyle, "Style.Subgroup"), 9, False),
+                                   (E(QgsLegendStyle, "Style.SymbolLabel"), 8.5, False)):
+                f = QFont("Arial", int(size))
+                f.setBold(bold)
+                sty = lg.rstyle(st)
+                try:
+                    tf = QgsTextFormat.fromQFont(f)
+                    tf.setSize(size)
+                    sty.setTextFormat(tf)
+                except Exception:  # noqa: BLE001
+                    f.setPointSizeF(size)
+                    sty.setFont(f)
+            lg.rstyle(E(QgsLegendStyle, "Style.Symbol")).setMargin(E(QgsLegendStyle, "Side.Top"), 1.0)
+        except Exception:  # noqa: BLE001
+            LOG.debug("legend style kept", exc_info=True)
+
+    @staticmethod
+    def _nice(raw, steps=(1, 2, 2.5, 5, 10)):
+        mag = 10 ** math.floor(math.log10(raw))
+        return next(f * mag for f in steps if f * mag >= raw - 1e-12)
+
+    def _map_grid(self, mp, crs):
+        """Coordinate grid: thin lines, zebra frame, numbers outside the frame; left / right numbers run
+        vertically (ascending), top / bottom horizontally. Metres as 470 000; degrees as 104°30'E."""
+        try:
+            from qgis.core import Qgis, QgsLayoutItemMapGrid as G
+            from .compat import _has_path
+
+            def en(new, old):
+                return E(Qgis, new) if _has_path(Qgis, new) else E(G, old)
+            ext = mp.extent()
+            span = min(ext.width(), ext.height())
+            if crs.isGeographic():
+                iv = next((v for v in (0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1, 2, 5) if span / v <= 7), 5)
+            else:
+                iv = self._nice(max(span / 6.0, 1.0), (1, 2, 5, 10))
+            g = G("Grid", mp)
+            mp.grids().addGrid(g)
+            g.setEnabled(True)
+            g.setCrs(crs)
+            g.setIntervalX(iv)
+            g.setIntervalY(iv)
+            g.setStyle(en("MapGridStyle.Lines", "GridStyle.Solid"))
+            try:
+                g.setGridLineColor(QColor(60, 60, 60, 110))
+                g.setGridLineWidth(0.12)
+            except Exception:  # noqa: BLE001
+                LOG.debug("ignored error", exc_info=True)
+            g.setFrameStyle(en("MapGridFrameStyle.Zebra", "FrameStyle.Zebra"))
+            g.setFrameWidth(1.2)
+            g.setAnnotationEnabled(True)
+            if crs.isGeographic():
+                g.setAnnotationFormat(en("MapGridAnnotationFormat.DegreeMinuteSuffix", "AnnotationFormat.DegreeMinuteSuffix"))
+            else:
+                g.setAnnotationFormat(en("MapGridAnnotationFormat.CustomFormat", "AnnotationFormat.CustomFormat"))
+                g.setAnnotationExpression("regexp_replace(format_number(@grid_number, 0), '[,.\u00a0\u202f]', ' ')")
+            g.setAnnotationPrecision(0)
+            g.setAnnotationFrameDistance(0.8)
+            try:
+                from qgis.core import QgsTextFormat
+                from qgis.PyQt.QtGui import QFont
+                tf = QgsTextFormat.fromQFont(QFont("Arial", 6))
+                tf.setSize(6)
+                g.setAnnotationTextFormat(tf)
+            except Exception:  # noqa: BLE001
+                from qgis.PyQt.QtGui import QFont
+                g.setAnnotationFont(QFont("Arial", 6))
+            outside = en("MapGridAnnotationPosition.OutsideMapFrame", "AnnotationPosition.OutsideMapFrame")
+            show = en("MapGridComponentVisibility.ShowAll", "DisplayMode.ShowAll")
+            for side, d_new, d_old in (("Left", "Vertical", "Vertical"),           # Vertical = ascending (bottom → top)
+                                       ("Right", "Vertical", "Vertical"),
+                                       ("Top", "Horizontal", "Horizontal"), ("Bottom", "Horizontal", "Horizontal")):
+                bs = en("MapGridBorderSide." + side, "BorderSide." + side)
+                g.setAnnotationPosition(outside, bs)
+                g.setAnnotationDisplay(show, bs)
+                g.setAnnotationDirection(en("MapGridAnnotationDirection." + d_new, "AnnotationDirection." + d_old), bs)
+            mp.updateBoundingRect()
+        except Exception:  # noqa: BLE001
+            LOG.warning("map grid not added", exc_info=True)
+
+    def _inset_map(self, L, mp, crs, mx, my, mw, mh, MM, slot=None):
+        """Small locator map (country outline + basemap) in the lower-right corner, with the main map's extent in red."""
+        try:
+            from qgis.core import (QgsFeature, QgsFillSymbol, QgsLayoutItemMap, QgsLayoutPoint, QgsLayoutSize,
+                                   QgsVectorLayer)
+            proj = QgsProject.instance()
+            outline = None
+            if self.admin is not None:
+                try:
+                    outline = self.admin.geometry(0, None)
+                except Exception:  # noqa: BLE001
+                    outline = None
+            if outline is None or outline.isEmpty():
+                return
+            for old in [lay for lay in proj.mapLayers().values() if lay.customProperty("rslab_inset")]:
+                proj.removeMapLayer(old.id())
+            vl = QgsVectorLayer("Polygon?crs=EPSG:4326", tr("Country outline (inset map)"), "memory")
+            f = QgsFeature()
+            f.setGeometry(outline)
+            vl.dataProvider().addFeatures([f])
+            vl.updateExtents()
+            vl.renderer().setSymbol(QgsFillSymbol.createSimple(
+                {"color": "238,238,228,255", "outline_color": "90,90,90,255", "outline_width": "0.2"}))
+            vl.setCustomProperty("rslab_inset", True)
+            proj.addMapLayer(vl, False)                     # not in the Layers panel
+            g = QgsGeometry(outline)
+            g.transform(QgsCoordinateTransform(QgsCoordinateReferenceSystem("EPSG:4326"), crs, proj))
+            cext = g.boundingBox()
+            if mp.extent().width() * mp.extent().height() > 0.45 * cext.width() * cext.height():
+                return                                      # the main map already shows (most of) the country
+            cext.scale(1.08)
+            ratio = cext.height() / max(cext.width(), 1e-9)
+            if slot:                                        # (x, y, max width, max height) in the side column
+                iw = min(slot[2], 52.0)
+                ih = iw * ratio
+                if ih > min(slot[3], 45.0):
+                    ih = min(slot[3], 45.0)
+                    iw = ih / ratio
+            else:
+                iw = min(42.0, mw * 0.28)
+                ih = max(22.0, min(40.0, iw * ratio))
+            im = QgsLayoutItemMap(L)
+            im.setId(tr("Inset map"))
+            im.setFrameEnabled(True)
+            im.setBackgroundColor(QColor(205, 225, 240))      # sea / outside the country
+            im.setLayers([vl])
+            im.setKeepLayerSet(True)
+            im.setCrs(crs)
+            L.addLayoutItem(im)
+            if slot:
+                im.attemptMove(QgsLayoutPoint(slot[0] + (slot[2] - iw) / 2, slot[1] + (slot[3] - ih) / 2, MM))
+            else:
+                im.attemptMove(QgsLayoutPoint(mx + mw - iw - 2, my + mh - ih - 2, MM))
+            im.attemptResize(QgsLayoutSize(iw, ih, MM))
+            im.zoomToExtent(cext)
+            try:
+                ov = im.overview()                          # first overview, created when missing
+            except Exception:  # noqa: BLE001
+                from qgis.core import QgsLayoutItemMapOverview
+                ov = QgsLayoutItemMapOverview(tr("Map extent"), im)
+                im.overviews().addOverview(ov)
+            ov.setLinkedMap(mp)
+            ov.setFrameSymbol(QgsFillSymbol.createSimple(
+                {"color": "220,30,30,70", "outline_color": "220,30,30,255", "outline_width": "0.5"}))
+            im.setZValue(mp.zValue() + 1)
+        except Exception:  # noqa: BLE001
+            LOG.warning("inset map not added", exc_info=True)
+
+    def _map_year(self, lyr):
+        """Year of the imagery: end of the download date range, else a year in the layer name / file, else today."""
+        import datetime
+        txt = [lyr.name()] if lyr is not None else []
+        txt.append(str((self.session.get("download") or {}).get("Dates", "")))
+        if lyr is not None:
+            txt.append(os.path.basename(lyr.source()))
+        for t in txt:
+            ys = re.findall(r"(?<!\d)(19[7-9]\d|20[0-4]\d)(?!\d)", t)
+            if ys:
+                return int(ys[-1])
+        return datetime.date.today().year
+
+    def _auto_map_title(self, lyr):
+        """Land-use map of <commune / district / province>, <year> — in Khmer:
+        ផែនទីការប្រើប្រាស់ដី ក្នុងស្រុក… ខេត្ត… ឆ្នាំ…"""
+        aoi = self.session.get("aoi_label", "")
+        if lyr is None or lyr.customProperty("rslab_key") not in self.LANDUSE_KEYS:
+            title = lyr.name() if lyr else tr("Map")
+            return title + " — " + aoi if aoi and aoi not in title else title
+        year = self._map_year(lyr)
+        adm = self.session.get("aoi_admin") or {}
+        units = adm.get("units") or []
+        if not units and adm.get("level"):                 # project saved by an older version
+            names = [n.strip() for n in str(adm.get("en", "")).split(",")][::-1]
+            kms = [n.strip() for n in str(adm.get("km", "")).split(",")][::-1]
+            codes = adm.get("codes") or []
+            ptype, pen = "", ""
+            for i, n in enumerate(names[:adm["level"]]):
+                kt = aoimod.guess_km_type(i + 1, codes[i] if i < len(codes) else "", n, pen, ptype)
+                units.append(dict(level=i + 1, en=n, km=kms[i] if len(kms) == len(names) else "", kmt=kt))
+                ptype, pen = kt, n
+        admin = getattr(self, "admin", None)
+        for u in units:                     # Khmer names that arrived after the AOI was chosen (OSM lookup)
+            if u.get("km") and u.get("kmt"):
+                continue
+            try:
+                rec = next((r for r in admin.records(u["level"]) if r["code"] == u.get("code")), None) if admin else None
+            except Exception:  # noqa: BLE001
+                rec = None
+            if rec:
+                u["km"] = u.get("km") or rec.get("km", "")
+                u["kmt"] = rec.get("kmt") or u.get("kmt", "")
+            if u["level"] == 1 and not u.get("km"):
+                u["km"] = aoimod.province_km(u.get("code", ""), u.get("en", ""))
+        if language() == "km":
+            digits = str.maketrans("0123456789", "០១២៣៤៥៦៧៨៩")
+            if units:
+                parts = [u.get("kmt", "") + (u.get("km") or (" " + u.get("en", "") + " ").rstrip())
+                         for u in reversed(units)]
+                where = " ក្នុង" + " ".join(parts)
+            elif adm:
+                where = " ក្នុង" + ("ប្រទេស" + (adm.get("country_km") or "កម្ពុជា"))
+            else:
+                where = (" — " + aoi) if aoi else ""
+            return "ផែនទីការប្រើប្រាស់ដី%s ឆ្នាំ%s" % (where, str(year).translate(digits))
+        en_word = {"ខេត្ត": "Province", "ស្រុក": "District", "ក្រុង": "Municipality", "ខណ្ឌ": "Khan",
+                   "ឃុំ": "Commune", "សង្កាត់": "Sangkat"}
+        if units:
+            parts = []
+            for u in reversed(units):
+                if u.get("kmt") == "រាជធានី":
+                    parts.append(u.get("en", ""))
+                else:
+                    parts.append(("%s %s" % (u.get("en", ""), en_word.get(u.get("kmt"), ""))).strip())
+            where = " of " + ", ".join(parts)
+        elif adm:
+            where = " of " + (adm.get("country") or "Cambodia")
+        else:
+            where = (" — " + aoi) if aoi else ""
+        return "Land use map%s, %d" % (where, year)
+
+    @staticmethod
+    def _clean_legend(lg, nl):
+        """Hide the raster band line ("Band 1: class (Gray)") and the 'Unclassified' (0) class in the legend."""
+        try:
+            from qgis.core import QgsMapLayerLegendUtils
+            from qgis.PyQt.QtCore import Qt
+            model = lg.model()
+            nodes = model.layerLegendNodes(nl)
+            role = E(Qt, "ItemDataRole.DisplayRole")
+            drop = {"unclassified", tr("Unclassified").strip().lower(), "មិនបានចាត់ថ្នាក់", "no data", "nodata"}
+            keep = []
+            for i, n in enumerate(nodes):
+                txt = str(n.data(role) or "").strip()
+                low = txt.lower()
+                if type(n).__name__ == "QgsSimpleLegendNode" or re.match(r"^band \d+", low) or low in drop \
+                        or re.match(r"^0\s+(unclassified|មិនបានចាត់ថ្នាក់)$", low):
+                    continue
+                keep.append(i)
+            if keep and len(keep) < len(nodes):
+                QgsMapLayerLegendUtils.setLegendNodeOrder(nl, keep)
+                model.refreshLayerLegend(nl)
+        except Exception:  # noqa: BLE001
+            LOG.debug("legend clean-up skipped", exc_info=True)
 
     # ============================================================ 8 CHANGE
     def build_change(self, P):
@@ -4009,7 +4704,7 @@ class Panel(QWidget):
     DATASET_CHOICES = [
         ("dem", "Elevation — Copernicus DEM 30 m (+ hillshade, slope)"),
         ("nasadem", "Elevation — NASADEM 30 m"),
-        ("worldcover", "Land cover — ESA WorldCover 10 m (newest)"),
+        ("worldcover", "Land cover — ESA WorldCover 10 m (2020 or 2021)"),
         ("lulc", "Land cover — Esri / Impact Observatory annual 10 m (year)"),
         ("water", "Surface water occurrence 1984–2021 — JRC 30 m"),
         ("modis", "MODIS NDVI 250 m — median of the dates above"),
@@ -4024,8 +4719,14 @@ class Panel(QWidget):
         if k == "nasadem":
             return 'dem = lee.Image.load("nasadem")\nMap.addLayer(dem, {"palette": "Spectral"}, "NASADEM (m)")\n'
         if k == "worldcover":
-            return ('wc = lee.Image.load("worldcover")\nMap.addLayer(wc, {}, "ESA WorldCover")\n'
-                    'print(wc.classAreas())\nChart.bars(wc.classAreas(), "WorldCover (ha)", "ha")\n')
+            # ESA WorldCover exists for 2020 (v100) and 2021 (v200) only
+            want = self.ds_year.value() if hasattr(self, "ds_year") else 2021
+            y = 2020 if want <= 2020 else 2021
+            if want not in (2020, 2021):
+                self.msg(tr("ESA WorldCover exists only for 2020 and 2021 — using %d. For other years choose "
+                            "'Esri / Impact Observatory annual' land cover.") % y, "warn")
+            return ('wc = lee.Image.load("worldcover", %d)\nMap.addLayer(wc, {}, "ESA WorldCover %d")\n'
+                    'print(wc.classAreas())\nChart.bars(wc.classAreas(), "WorldCover %d (ha)", "ha")\n' % (y, y, y))
         if k == "lulc":
             y = self.ds_year.value()
             return ('lc = lee.Image.load("lulc-annual", %d)\nMap.addLayer(lc, {}, "Land cover %d")\n'
@@ -4407,6 +5108,13 @@ class Panel(QWidget):
             self.msg(str(e), "err")
 
     def cleanup(self):
+        self._watch_aoi_selection(None)
+        prj = QgsProject.instance()
+        for sig, slot in ((prj.layersAdded, self._on_layers_added), (prj.layersRemoved, self._fs_refresh_soon)):
+            try:
+                sig.disconnect(slot)
+            except (TypeError, RuntimeError):
+                pass
         if getattr(self, "lb_marker", None) is not None:
             try:
                 self.canvas.scene().removeItem(self.lb_marker)

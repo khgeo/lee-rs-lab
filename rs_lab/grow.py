@@ -59,8 +59,10 @@ def grow_from_array(X, seed_rc, tolerance=1.0, max_pixels=2000):
     seed = np.nanmean(nb_seed, 1)                   # 3×3 mean: steadier than one pixel
     sd = np.array([np.nanstd(X[i][valid]) for i in range(nb)])
     sd[~np.isfinite(sd) | (sd <= 0)] = 1.0
-    with np.errstate(invalid="ignore"):
-        d = np.sqrt(np.nanmean(((X - seed[:, None, None]) / sd[:, None, None]) ** 2, 0))
+    # distance only where every band has data (nodata pixels outside the AOI have none: no empty means)
+    d = np.full((h, w), np.inf)
+    Z = (X[:, valid] - seed[:, None]) / sd[:, None]
+    d[valid] = np.sqrt((Z ** 2).mean(0))
     similar = valid & (d <= float(tolerance))
     similar[r, c] = True
     region = np.zeros((h, w), bool)
