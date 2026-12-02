@@ -787,5 +787,14 @@
  "ESA WorldCover exists only for 2020 and 2021 — using %d. For other years choose 'Esri / Impact Observatory annual' land cover.": "ESA WorldCover មានតែឆ្នាំ 2020 និង 2021 ប៉ុណ្ណោះ — កំពុងប្រើ %d។ សម្រាប់ឆ្នាំផ្សេងទៀត សូមជ្រើស គម្របដីប្រចាំឆ្នាំ 'Esri / Impact Observatory'។",
  "Selected features only": "តែធាតុដែលបានជ្រើសរើសប៉ុណ្ណោះ",
  "Use only the features selected on the map (Select Features tool or attribute table); untick to use the whole layer.": "ប្រើតែធាតុដែលបានជ្រើសលើផែនទី (ឧបករណ៍ជ្រើសធាតុ ឬតារាងអាត្រីប៊ុយ); ដោះធីកចេញ ដើម្បីប្រើស្រទាប់ទាំងមូល។",
- "No features are selected. Select them on the map (Select Features tool) or in the attribute table, or untick 'Selected features only'.": "មិនទាន់មានធាតុដែលបានជ្រើសទេ។ ជ្រើសវាលើផែនទី (ឧបករណ៍ជ្រើសធាតុ) ឬក្នុងតារាងអាត្រីប៊ុយ ឬដោះធីក 'តែធាតុដែលបានជ្រើសរើសប៉ុណ្ណោះ'។"
+ "No features are selected. Select them on the map (Select Features tool) or in the attribute table, or untick 'Selected features only'.": "មិនទាន់មានធាតុដែលបានជ្រើសទេ។ ជ្រើសវាលើផែនទី (ឧបករណ៍ជ្រើសធាតុ) ឬក្នុងតារាងអាត្រីប៊ុយ ឬដោះធីក 'តែធាតុដែលបានជ្រើសរើសប៉ុណ្ណោះ'។",
+ "Class %s": "ថ្នាក់ %s",
+ "'fid' is the feature number, not the class. Choose the class id field (e.g. class_id).": "'fid' ជាលេខរៀងរបស់ធាតុ មិនមែនលេខថ្នាក់ទេ។ សូមជ្រើសវាលលេខថ្នាក់ (ឧ. class_id)។",
+ "Class id field changed from 'fid' to '%s'.": "វាលលេខថ្នាក់ត្រូវបានប្ដូរពី 'fid' ទៅ '%s'។",
+ "Adds the ticked index layers to the image bands, in one new image — plus, if you want, texture, other dates, Sentinel-1 and terrain. Classifiers then see greenness, water, pattern and seasonal change directly. Random Forest gains most; for Maximum Likelihood keep the list short.": "បន្ថែមស្រទាប់សន្ទស្សន៍ដែលបានធីក ទៅក្នុងប៊ែនរូបភាព ជារូបភាពថ្មីមួយ — ហើយបើចង់ បន្ថែមវាយនភាព កាលបរិច្ឆេទផ្សេងទៀត Sentinel-1 និងសណ្ឋានដី។ ក្បួនចាត់ថ្នាក់អាចមើលឃើញភាពបៃតង ទឹក លំនាំ និងការប្រែប្រួលតាមរដូវដោយផ្ទាល់។ Random Forest ទទួលបានផលល្អបំផុត; សម្រាប់ Maximum Likelihood សូមជ្រើសតិចៗ។",
+ "Indices to add (index layers of this image in the Layers panel):": "សន្ទស្សន៍ដែលត្រូវបន្ថែម (ស្រទាប់សន្ទស្សន៍នៃរូបភាពនេះ ក្នុងផ្ទាំងស្រទាប់)៖",
+ "Only ticked indices are added. Removing an index layer from the Layers panel also removes it from this list.": "មានតែសន្ទស្សន៍ដែលបានធីកប៉ុណ្ណោះដែលត្រូវបន្ថែម។ ការលុបស្រទាប់សន្ទស្សន៍ចេញពីផ្ទាំងស្រទាប់ ក៏លុបវាចេញពីបញ្ជីនេះដែរ។",
+ "No index layers yet — press 'Compute indices' above first.": "មិនទាន់មានស្រទាប់សន្ទស្សន៍ទេ — សូមចុច 'គណនាសន្ទស្សន៍' ខាងលើជាមុនសិន។",
+ "Tick at least one index layer, texture, date or layer to add.": "ធីកស្រទាប់សន្ទស្សន៍ វាយនភាព កាលបរិច្ឆេទ ឬស្រទាប់ យ៉ាងហោចណាស់មួយ។",
+ "Classes taken from the training layer %s: %s": "បានយកថ្នាក់ពីស្រទាប់ហ្វឹកហាត់ %s៖ %s"
 }

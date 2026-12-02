@@ -2018,9 +2018,18 @@ class Panel(QWidget):
         # ---- feature stack: original bands + indices (+ other layers) as ONE image for classification
         sub(lay, tr("Feature stack for classification"))
         lay.addWidget(QLabel("<small>%s</small>" % tr(
-            "Adds the indices ticked above to the image bands, in one new image — plus, if you want, texture, other "
+            "Adds the ticked index layers to the image bands, in one new image — plus, if you want, texture, other "
             "dates, Sentinel-1 and terrain. Classifiers then see greenness, water, pattern and seasonal change "
             "directly. Random Forest gains most; for Maximum Likelihood keep the list short.")))
+        lay.addWidget(QLabel(tr("Indices to add (index layers of this image in the Layers panel):")))
+        self.fs_idx = checklist(60)
+        self.fs_idx.setObjectName("fs_idx")
+        self.fs_idx.setToolTip(tr("Only ticked indices are added. Removing an index layer from the Layers panel "
+                                  "also removes it from this list."))
+        lay.addWidget(self.fs_idx)
+        self.fs_idx_note = QLabel("<small>%s</small>" % tr("No index layers yet — press 'Compute indices' above first."))
+        self.fs_idx_note.setWordWrap(True)
+        lay.addWidget(self.fs_idx_note)
         self.fs_tex = QCheckBox(tr("Texture (GLCM contrast, dissimilarity, homogeneity, local std.) of band"))
         self.fs_tex.setObjectName("fs_tex")
         self.fs_tex.setToolTip(tr("Separates orchards, plantations and villages from crops and bare soil by "
@@ -2055,11 +2064,10 @@ class Panel(QWidget):
         lay.addWidget(self.fs_sum)
         lay.addLayout(row(btn(tr("Build feature stack"), self.run_feature_stack, primary=True),
                           btn("↻", self.fill_fs_extra, tip=tr("Refresh the layer list")), "stretch"))
-        for lw in (self.fs_extra, self.fs_dates, self.idx_list):
+        for lw in (self.fs_extra, self.fs_dates, self.fs_idx):
             lw.itemChanged.connect(self.fs_summary)
         self.fs_tex.toggled.connect(self.fs_summary)
         self.fs_tex_band.currentIndexChanged.connect(self.fs_summary)
-        self.cx_expr.textChanged.connect(self.fs_summary)
         prj = QgsProject.instance()
         prj.layersAdded.connect(self._on_layers_added)
         prj.layersRemoved.connect(self._fs_refresh_soon)
@@ -2072,14 +2080,22 @@ class Panel(QWidget):
             from qgis.core import QgsRasterLayer
             cur = self.i_raster.currentLayer()
             was_x, was_d = set(checked_data(self.fs_extra)), set(checked_data(self.fs_dates))
-            self.fs_extra.blockSignals(True)
-            self.fs_dates.blockSignals(True)
-            self.fs_extra.clear()
-            self.fs_dates.clear()
+            seen_i = {self.fs_idx.item(i).data(USER_ROLE) for i in range(self.fs_idx.count())}
+            off_i = seen_i - set(checked_data(self.fs_idx))
+            for lw in (self.fs_extra, self.fs_dates, self.fs_idx):
+                lw.blockSignals(True)
+                lw.clear()
             self.fill_bands(cur, [self.fs_tex_band], [layer_info(cur).roles.get("nir")] if layer_info(cur) else None)
             for lyr in QgsProject.instance().mapLayers().values():
                 if not isinstance(lyr, QgsRasterLayer) or lyr is cur or not layer_path(lyr):
                     continue
+                idx = self._index_of_layer(lyr, cur)
+                if idx is not None:              # index layer of this image → the "Indices to add" list
+                    add_check(self.fs_idx, idx, lyr.id(), on=lyr.id() not in off_i,
+                              tip=lyr.customProperty("rslab_expr") or catalog.INDICES.get(idx, ("",))[0])
+                    continue
+                if lyr.customProperty("rslab_index"):
+                    continue                     # index of another image: not a feature of this one
                 if lyr.customProperty("rslab_key") in ("Classification", "Sieved map", "Clusters", "Change",
                                                        "From–to change", "Labelled clusters", "Land cover", "Otsu mask"):
                     continue                     # class maps are not features
@@ -2089,11 +2105,42 @@ class Panel(QWidget):
                 if inf is not None and "red" in inf.roles and "nir" in inf.roles:
                     add_check(self.fs_dates, lyr.name(), lyr.id(), on=lyr.id() in was_d)
                 add_check(self.fs_extra, "%s (%d)" % (lyr.name(), lyr.bandCount()), lyr.id(), on=lyr.id() in was_x)
-            self.fs_extra.blockSignals(False)
-            self.fs_dates.blockSignals(False)
+            for lw in (self.fs_extra, self.fs_dates, self.fs_idx):
+                lw.blockSignals(False)
+            self.fs_idx.setVisible(self.fs_idx.count() > 0)
+            self.fs_idx_note.setVisible(self.fs_idx.count() == 0)
             self.fs_summary()
         except RuntimeError:
             return
+
+    @staticmethod
+    def _index_of_layer(lyr, cur):
+        """Index name if `lyr` is a spectral-index layer computed from image `cur`, else None.
+        Layers made before 2.6.2 carry no tag: a one-band layer named like a catalogue index counts."""
+        if cur is None:
+            return None
+        name = lyr.customProperty("rslab_index")
+        if name:
+            src = lyr.customProperty("rslab_src")
+            return str(name) if (not src or src == cur.id()) else None
+        if lyr.bandCount() == 1 and lyr.name() in catalog.INDICES and not lyr.customProperty("rslab_key"):
+            return lyr.name()
+        return None
+
+    def _fs_indices(self):
+        """(catalogue index names, custom (name, expression) or None) from the ticked index layers."""
+        names, custom = [], None
+        for lid in checked_data(self.fs_idx):
+            x = QgsProject.instance().mapLayer(lid)
+            if x is None:
+                continue
+            n = self._index_of_layer(x, self.i_raster.currentLayer())
+            expr = x.customProperty("rslab_expr")
+            if expr and custom is None:
+                custom = (n or "custom", str(expr))
+            elif n in catalog.INDICES and n not in names:
+                names.append(n)
+        return names, custom
 
     def _newest_added(self):
         ids, self._added_ids = getattr(self, "_added_ids", []), []
@@ -2129,8 +2176,8 @@ class Panel(QWidget):
             return [lw.item(i).text().rsplit(" (", 1)[0] for i in range(lw.count())
                     if lw.item(i).checkState() == CHECKED]
         parts = []
-        idx = checked_data(self.idx_list) + ([self.cx_name.text().strip() or "custom"]
-                                             if self.cx_expr.text().strip() else [])
+        nm, cu = self._fs_indices()
+        idx = nm + ([cu[0]] if cu else [])
         if idx:
             parts.append(tr("indices") + ": " + ", ".join(idx))
         if self.fs_tex.isChecked():
@@ -2154,9 +2201,9 @@ class Panel(QWidget):
         if lyr is None or not layer_info(lyr):
             self.msg(tr("Choose an image."), "warn")
             return
-        names = checked_data(self.idx_list)
-        custom = (self.cx_name.text().strip(), self.cx_expr.text().strip()) if self.cx_expr.text().strip() else None
+        names, custom = self._fs_indices()        # only the ticked index layers still in the Layers panel
         sc, off = (self.i_scale.value(), self.i_off.value()) if self.do_scale.isChecked() else (1.0, 0.0)
+
         def picked(lw):
             out = []
             for lid in checked_data(lw):
@@ -2167,7 +2214,7 @@ class Panel(QWidget):
         extras, dates = picked(self.fs_extra), picked(self.fs_dates)
         texture = (self.fs_tex_band.currentData(), self.fs_tex_win.value()) if self.fs_tex.isChecked() else None
         if not names and not custom and not extras and not dates and not texture:
-            self.msg(tr("Tick at least one index, texture, date or layer to add."), "warn")
+            self.msg(tr("Tick at least one index layer, texture, date or layer to add."), "warn")
             return
         base = re.sub(r"[^\w\-]+", "_", lyr.name())[:40] or "image"
 
@@ -2263,6 +2310,12 @@ class Panel(QWidget):
                     continue
                 l2 = rio.add_single_layer(r["path"], r["name"], ramps.get(r["name"], "Spectral"), r["p2"], r["p98"],
                                           tr(GROUP))
+                if l2 is not None:                 # remembered so the feature stack lists the index layers
+                    self.tag(l2, r["name"])        # key = its own name, so a language switch keeps the name
+                    l2.setCustomProperty("rslab_index", r["name"])
+                    l2.setCustomProperty("rslab_src", lyr.id())
+                    if custom and r["name"] == (custom[0] or "custom"):
+                        l2.setCustomProperty("rslab_expr", custom[1])
                 if "mask" in r:
                     mk = rio.add_class_layer(r["mask"], self.name("Otsu mask", " " + r["name"]),
                                              [(1, "below threshold", "#e8e2c8"), (2, "above threshold", "#2b83ba")],
@@ -2752,6 +2805,19 @@ class Panel(QWidget):
         cl = self.session.get("classes") or [list(c) for c in rio.DEFAULT_CLASSES]
         return [tuple(c) for c in cl]
 
+    _EXTRA_COLS = ("#e377c2", "#17becf", "#bcbd22", "#7f7f7f", "#9467bd", "#ff7f0e", "#8c564b", "#c5b0d5")
+
+    def _trained_legend(self, ids, unclassified=False):
+        """Legend for a classified map: only the given class ids (e.g. the ones that were trained),
+        with names and colours from the class scheme. Ids missing from the scheme get 'Class <id>'."""
+        scheme = {int(c[0]): tuple(c) for c in self.classes()}
+        out = []
+        for i, v in enumerate(sorted({int(x) for x in ids if int(x) != 0})):
+            out.append(scheme.get(v) or (v, "Class %s", self._EXTRA_COLS[i % len(self._EXTRA_COLS)], [str(v)]))
+        if unclassified:
+            out.append((0, "Unclassified", "#000000"))
+        return out
+
     SCHEMES = [
         ("rslab", "RS Lab default (6 classes)", [list(c) for c in rio.DEFAULT_CLASSES]),
         ("lulc", "LULC level 1 (8 classes)", [[1, "Forest", "#1a7431"], [2, "Agriculture", "#f2d43d"],
@@ -2840,8 +2906,8 @@ class Panel(QWidget):
         self.t_field = QgsFieldComboBox()
         self.t_field.setObjectName("t_field")
         self.t_field.setFilters(field_filter_numeric())
-        self.t_layer.layerChanged.connect(self.t_field.setLayer)
-        self.t_field.setLayer(self.t_layer.currentLayer())
+        self.t_layer.layerChanged.connect(self._t_layer_changed)
+        self._t_layer_changed(self.t_layer.currentLayer())
         gf.addRow(tr("Class id field"), self.t_field)
         # ---- click-to-grow ("magic wand"): one click = one training polygon of similar, connected pixels
         self.mw_box = QWidget()
@@ -3313,6 +3379,74 @@ class Panel(QWidget):
     def style_training(self, vl):
         rio.set_vector_classes(vl, self.classes(), "class_id")
 
+    CLASS_FIELDS = ("class_id", "classid", "class", "id_class", "lc_id", "code", "value")
+
+    def _t_layer_changed(self, vl):
+        """Set the layer and pick its class field (class_id, ...) instead of the first number field (fid)."""
+        self.t_field.setLayer(vl)
+        if vl is None:
+            return
+        names = {f.name().lower(): f.name() for f in vl.fields()}
+        for n in self.CLASS_FIELDS:
+            if n in names:
+                self.t_field.setField(names[n])
+                break
+        else:
+            if self.t_field.currentField().lower() == "fid":
+                other = [f.name() for f in vl.fields() if f.name().lower() != "fid" and f.isNumeric()]
+                if other:
+                    self.t_field.setField(other[0])
+        self._sync_classes_from_training(vl)
+
+    @staticmethod
+    def _training_classes(vl):
+        """Class list [(id, name, '#hex'[, args])] stored on / shown by a training layer, or None.
+        1) the list RS Lab stored on the layer, 2) the layer's categorized style ('<id> <name>' labels)."""
+        import json
+        if vl is None or not hasattr(vl, "renderer"):
+            return None
+        raw = vl.customProperty(rio.CLASS_PROP)
+        if raw:
+            try:
+                out = []
+                for e in json.loads(raw):        # (id, key, colour); a %-template is resolved to its label
+                    key = rio.class_label(e[1], e[3]) if len(e) > 3 and e[3] else str(e[1])
+                    out.append((int(e[0]), key, str(e[2])))
+                if out:
+                    return sorted(out)
+            except Exception:  # noqa: BLE001
+                LOG.debug("class list on layer not readable", exc_info=True)
+        r = vl.renderer()
+        if r is None or not hasattr(r, "categories"):
+            return None
+        out = []
+        for cat in r.categories():
+            try:
+                v = int(float(cat.value()))
+            except (TypeError, ValueError):
+                continue
+            lab = re.sub(r"^\s*%d\s*[-.:]?\s*" % v, "", cat.label() or "") or str(v)
+            out.append((v, lab, cat.symbol().color().name() if cat.symbol() else "#888888"))
+        return sorted(out) or None
+
+    def _sync_classes_from_training(self, vl, say=True):
+        """The class ids in the training layer were drawn with that layer's classes, so use them
+        (names and colours) for the legend, tables and buttons — not a different scheme in the panel."""
+        tc = self._training_classes(vl)
+        if not tc:
+            return False
+        cur = [(int(c[0]), str(c[1]), str(c[2]).lower()) for c in self.classes()]
+        new = [(int(c[0]), str(c[1]), str(c[2]).lower()) for c in tc]
+        if cur == new:
+            return False
+        self.session["classes"] = [list(c) for c in tc]
+        if getattr(self, "cls_table", None) is not None:
+            self.render_classes()
+        if say and getattr(self, "status", None) is not None:
+            self.msg(tr("Classes taken from the training layer %s: %s") % (
+                vl.name(), ", ".join("%d %s" % (c[0], tr(c[1])) for c in tc)), "warn")
+        return True
+
     def _training(self):
         lyr = self.s_raster.currentLayer()
         tl = self.t_layer.currentLayer()
@@ -3321,6 +3455,14 @@ class Panel(QWidget):
         if lyr is None or tl is None or not fld or not bands:
             self.msg(tr("Choose the image, bands, training layer and class id field."), "warn")
             return None
+        if fld.lower() == "fid":
+            self._t_layer_changed(tl)
+            fld = self.t_field.currentField()
+            if fld.lower() == "fid":
+                self.msg(tr("'fid' is the feature number, not the class. Choose the class id field (e.g. class_id)."),
+                         "warn")
+                return None
+            self.msg(tr("Class id field changed from 'fid' to '%s'.") % fld, "warn")
         if tl.isEditable() and tl.isModified():
             tl.commitChanges()
             tl.startEditing()
@@ -3328,6 +3470,7 @@ class Panel(QWidget):
         if info is None:
             self.msg(tr("Choose an image file layer (not a web basemap)."), "warn")
             return None
+        self._sync_classes_from_training(tl)
         vec, ln = rio.export_vector_for_raster(tl, info)
         return lyr, bands, vec, ln, fld
 
@@ -3406,18 +3549,20 @@ class Panel(QWidget):
                 return
             self.session["supervised"] = res
             self.render_sup()
-            cl = self.classes()
+            # legend = only the classes that were trained (not every class of the scheme)
+            trained = sorted(int(c) for c in (res.get("train_counts") or {})) or [v for v, *_ in res["areas"]]
+            rejects = k == "para" or (k in ("maxlik", "mindist", "sam") and pv > 0)
+            cl = self._trained_legend(trained, unclassified=rejects)
             if res.get("path2"):
                 n2 = " (%s) — %s" % (tr(res["classifier"]), lyr2.name())
-                l3 = rio.add_class_layer(res["path2"], self.name("Classification", n2),
-                                         list(cl) + [(0, "Unclassified", "#000000")], tr(GROUP))
+                l3 = rio.add_class_layer(res["path2"], self.name("Classification", n2), cl, tr(GROUP))
                 self.tag(l3, "Classification", " (%s) — %s" % (res["classifier"], lyr2.name()))
                 n1 = " (%s) — %s" % (tr(res["classifier"]), lyr.name())
                 d1, d2 = self._layer_date(lyr), self._layer_date(lyr2)
                 first_is_1 = (d1 or "") <= (d2 or "")
                 self._pending_change = (n1, l3, first_is_1)
             l2 = rio.add_class_layer(res["path"], self.name("Classification", " (%s)" % tr(res["classifier"])),
-                                     list(cl) + [(0, "Unclassified", "#000000")], tr(GROUP))
+                                     cl, tr(GROUP))
             self.tag(l2, "Classification", " (%s)" % res["classifier"])
             self.a_class.setLayer(l2)
             self.v_raster.setLayer(l2)
@@ -3847,14 +3992,14 @@ class Panel(QWidget):
             if not ok or not res:
                 self.msg(err or tr("cancelled"), "err")
                 return
-            legend = list(cl) + [(0, "Unclassified", "#000000")]
+            legend = self._trained_legend(res.get("values") or [c[0] for c in cl])   # only classes in the map
             sfx = " (%.2f ha)" % self.v_mmu.value()
             l2 = rio.add_class_layer(res["path"], self.name("Sieved map", sfx), legend, tr(GROUP))
             self.tag(l2, "Sieved map", sfx)
             txt = tr("Sieve: %d pixels (min. %d px) changed.") % (res["changed"], res["min_px"])
             if res.get("gpkg"):
                 vl = QgsVectorLayer(res["gpkg"] + "|layername=classes", self.name("Class polygons"), "ogr")
-                rio.set_vector_classes(vl, cl, "class_id")
+                rio.set_vector_classes(vl, legend, "class_id")
                 QgsProject.instance().addMapLayer(vl)
                 self.tag(vl, "Class polygons")
                 txt += " " + tr("%d polygons saved to %s") % (res["n_poly"], res["gpkg"])

@@ -718,7 +718,8 @@ def sieve_vectorize(task, class_path, mmu_ha, eight, polygons, out_dir, names=No
         ds = None
     res = rio.read_band(out, 1)
     changed = int((np.nan_to_num(res).astype("int32") != src).sum())
-    result = dict(path=out, min_px=min_px, changed=changed)
+    vals = np.unique(np.nan_to_num(res).astype("int32"))
+    result = dict(path=out, min_px=min_px, changed=changed, values=[int(v) for v in vals if v != 0])
     if task is not None:
         task.setProgress(50)
     if polygons:
