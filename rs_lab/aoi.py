@@ -49,13 +49,35 @@ def _ua():
 def _download(url, fn, timeout=600):
     req = urllib.request.Request(web_url(url), headers=_ua())  # noqa: S310  # nosec B310
     with urllib.request.urlopen(req, timeout=timeout) as r, open(fn + ".part", "wb") as f:  # noqa: S310  # nosec B310
+        ctype = (r.headers.get("Content-Type") or "").lower()
+        if "text/html" in ctype:
+            raise IOError("the server sent a web page instead of the file (try again later)")
         while True:
             chunk = r.read(1 << 20)
             if not chunk:
                 break
             f.write(chunk)
+    if fn.lower().endswith(".zip") and not zipfile.is_zipfile(fn + ".part"):
+        os.remove(fn + ".part")
+        raise IOError("the download is not a valid zip file (incomplete or blocked; try again later)")
     os.replace(fn + ".part", fn)
     return fn
+
+
+def _safe_open(path):
+    """ogr.Open that never raises: with GDAL exceptions on (as in QGIS) one unreadable file — e.g. a FileGDB
+    written by a newer ArcGIS — used to abort the whole scan, hiding good shapefiles in the same folder."""
+    try:
+        return ogr.Open(path)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _is_gdb(path):
+    try:
+        return any(n == "gdb" or n.endswith(".gdbtable") for n in os.listdir(path))
+    except OSError:
+        return False
 
 
 def _level_of(text):
@@ -71,6 +93,48 @@ def _level_of(text):
 
 def _clean_code(v):
     return re.sub(r"[^0-9]", "", str(v or ""))
+
+
+# ------------------------------------------------------------------ Khmer names
+# The 2026 HDX COD-AB release and the ODC GeoJSON have English names only. Provinces come from this table;
+# districts and communes from OpenStreetMap (name / name:km), fetched once and cached beside the boundaries.
+PROV_KM = {1: "បន្ទាយមានជ័យ", 2: "បាត់ដំបង", 3: "កំពង់ចាម", 4: "កំពង់ឆ្នាំង", 5: "កំពង់ស្ពឺ", 6: "កំពង់ធំ",
+           7: "កំពត", 8: "កណ្ដាល", 9: "កោះកុង", 10: "ក្រចេះ", 11: "មណ្ឌលគិរី", 12: "ភ្នំពេញ", 13: "ព្រះវិហារ",
+           14: "ព្រៃវែង", 15: "ពោធិ៍សាត់", 16: "រតនគិរី", 17: "សៀមរាប", 18: "ព្រះសីហនុ", 19: "ស្ទឹងត្រែង",
+           20: "ស្វាយរៀង", 21: "តាកែវ", 22: "ឧត្ដរមានជ័យ", 23: "កែប", 24: "ប៉ៃលិន", 25: "ត្បូងឃ្មុំ"}
+PROV_EN = {1: "banteaymeanchey", 2: "battambang", 3: "kampongcham", 4: "kampongchhnang", 5: "kampongspeu",
+           6: "kampongthom", 7: "kampot", 8: "kandal", 9: "kohkong kaohkong", 10: "kratie kracheh",
+           11: "mondulkiri mondolkiri", 12: "phnompenh", 13: "preahvihear", 14: "preyveng", 15: "pursat pouthisat",
+           16: "ratanakkiri ratanakiri rotanakiri", 17: "siemreap", 18: "preahsihanouk sihanoukville",
+           19: "stungtreng stuengtraeng", 20: "svayrieng", 21: "takeo takev", 22: "oddarmeanchey otdarmeanchey",
+           23: "kep kaeb", 24: "pailin", 25: "tboungkhmum tbongkhmum"}
+KM_PREFIXES = ("រាជធានី", "ខេត្ត", "ខណ្ឌ", "ក្រុង", "ស្រុក", "សង្កាត់", "ឃុំ")
+OSM_LEVEL = {1: "4", 2: "6", 3: "8"}
+OVERPASS = ("https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter",
+            "https://overpass.private.coffee/api/interpreter", "https://maps.mail.ru/osm/tools/overpass/api/interpreter")
+
+
+def _norm(t):
+    t = re.sub(r"^(krong|khan|srok|khum|sangkat|province|district|commune)\s+", "", str(t or "").lower().strip())
+    t = re.sub(r"\s+(province|district|commune|municipality|city|town|khan|krong)$", "", t)
+    return re.sub(r"[^a-z]", "", t)
+
+
+def split_km(name):
+    """'ស្រុកកំពង់លែង' → ('ស្រុក', 'កំពង់លែង'); a name without a unit word → ('', name)."""
+    n = (name or "").strip()
+    for p in KM_PREFIXES:
+        if n.startswith(p) and len(n) > len(p):
+            return p, n[len(p):].strip()
+    return "", n
+
+
+def province_km(code, en):
+    c = _clean_code(code).lstrip("0")
+    if c.isdigit() and int(c) in PROV_KM and len(c) <= 2:
+        return PROV_KM[int(c)]
+    n = _norm(en)
+    return next((PROV_KM[k] for k, v in PROV_EN.items() if n and n in v.split()), "")
 
 
 class VectorAdmin:
@@ -97,7 +161,7 @@ class VectorAdmin:
     def _candidates(self):
         for root, dirs, files in os.walk(self.dir):
             for d in list(dirs):
-                if d.lower().endswith(".gdb"):
+                if d.lower().endswith(".gdb") and _is_gdb(os.path.join(root, d)):
                     yield os.path.join(root, d)
             for fn in files:
                 if fn.lower().endswith((".shp", ".gpkg", ".geojson", ".json")) and not fn.endswith(".part"):
@@ -108,18 +172,23 @@ class VectorAdmin:
             return False
         found = {}
         for p in self._candidates():
-            ds = ogr.Open(p)
+            ds = _safe_open(p)
             if ds is None:
                 continue
             for i in range(ds.GetLayerCount()):
                 lyr = ds.GetLayer(i)
+                if lyr is None:
+                    continue
                 gt = ogr.GT_Flatten(lyr.GetGeomType())
                 if gt not in (ogr.wkbPolygon, ogr.wkbMultiPolygon, ogr.wkbUnknown):
                     continue
                 lev = _level_of(lyr.GetName()) or _level_of(os.path.basename(p))
                 if lev is None or lev in found and not p.lower().endswith(".gpkg"):
                     continue
-                f = self._fields(lyr, lev)
+                try:
+                    f = self._fields(lyr, lev)
+                except Exception:  # noqa: BLE001  (unreadable layer, e.g. unsupported FileGDB feature)
+                    f = None
                 if f:
                     found[lev] = dict(path=p, layer=lyr.GetName(), **f)
             ds = None
@@ -188,8 +257,9 @@ class VectorAdmin:
                 code = feat.GetField(L["code"]) if L["code"] else None
                 par = feat.GetField(L["parent"]) if L["parent"] else None
                 out.append(dict(fid=feat.GetFID(), en=(en or km or "").strip(), km=(km or "").strip(),
-                                code=str(code) if code is not None else "fid%d" % feat.GetFID(), parent=par))
+                                code=str(code) if code is not None else "fid%d" % feat.GetFID(), parent=par, kmt=""))
             ds = None
+            self._apply_khmer(level, out)
             self._recs[level] = out
             if level >= 2 and not L["parent"] and (level - 1) in self.layers:
                 self._link_parents(level)
@@ -231,6 +301,158 @@ class VectorAdmin:
 
     def has_level(self, level):
         return level in self.layers
+
+    # --------------------------------------------------------- Khmer names (Cambodia)
+    def _km_file(self):
+        return os.path.join(self.dir, "km_names.json")
+
+    def _km_table(self):
+        if not hasattr(self, "_kmt"):
+            try:
+                with open(self._km_file(), encoding="utf-8") as f:
+                    self._kmt = json.load(f)
+            except (OSError, ValueError):
+                self._kmt = {}
+        return self._kmt
+
+    def _apply_khmer(self, level, recs):
+        if getattr(self, "iso3", "KHM") != "KHM":
+            return
+        tab = self._km_table().get(str(level), {})
+        for r in recs:
+            hit = tab.get(r["code"])
+            if hit:
+                if not r["km"] or not KHMER.search(r["km"]):
+                    r["km"] = hit[0]
+                r["kmt"] = hit[1]
+            elif level == 1 and not KHMER.search(r["km"] or ""):
+                r["km"] = province_km(r["code"], r["en"])
+            if r["km"]:
+                t, r["km"] = split_km(r["km"])
+                r["kmt"] = r["kmt"] or t
+
+    def needs_khmer(self):
+        """True when district / commune names lack Khmer and no OSM lookup is cached yet."""
+        if getattr(self, "iso3", "KHM") != "KHM" or os.path.exists(self._km_file()):
+            return False
+        for lev in (2, 3):
+            if lev in self.layers:
+                recs = self.records(lev)
+                if recs and sum(1 for r in recs if r["km"]) < 0.5 * len(recs):
+                    return True
+        return False
+
+    def km_type(self, level, code, en="", parent_en="", parent_type=""):
+        """Khmer unit word for the title: ខេត្ត / រាជធានី, ស្រុក / ក្រុង / ខណ្ឌ, ឃុំ / សង្កាត់."""
+        try:
+            rec = next((r for r in self.records(level) if r["code"] == code), None) if level in self.layers else None
+        except Exception:  # noqa: BLE001
+            rec = None
+        if rec and rec.get("kmt"):
+            return rec["kmt"]
+        return guess_km_type(level, code, en, parent_en, parent_type)
+
+    def _ogr_units(self, level):
+        """[(record, ogr geometry in EPSG:4326)] for one level."""
+        from osgeo import osr
+        L = self.layers[level]
+        ds = ogr.Open(L["path"])
+        lyr = ds.GetLayerByName(L["layer"])
+        srs = lyr.GetSpatialRef()
+        ct = None
+        if srs is not None:
+            t = osr.SpatialReference()
+            t.ImportFromEPSG(4326)
+            t.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+            srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+            if not srs.IsSame(t):
+                ct = osr.CoordinateTransformation(srs, t)
+        out = []
+        for rec in self.records(level):
+            feat = lyr.GetFeature(rec["fid"])
+            g = feat.GetGeometryRef() if feat is not None else None
+            if g is None:
+                continue
+            g = g.Clone()
+            if ct is not None:
+                g.Transform(ct)
+            out.append((rec, g))
+        ds = None
+        return out
+
+    def fetch_khmer(self, task=None):
+        """Khmer names of provinces, districts and communes from OpenStreetMap (Overpass, several servers),
+        matched to the boundary units by location and English name; cached as km_names.json."""
+        import difflib
+        import urllib.parse
+        q = ('[out:json][timeout:180];area["ISO3166-1"="KH"][admin_level=2]->.a;'
+             'rel(area.a)["boundary"="administrative"]["admin_level"~"^(4|6|8)$"];out tags center;')
+        data, errs = None, []
+        for url in OVERPASS:
+            if task is not None and task.isCanceled():
+                return False
+            try:
+                body = urllib.parse.urlencode({"data": q}).encode()
+                req = urllib.request.Request(url, data=body, headers=_ua())  # noqa: S310  # nosec B310
+                with urllib.request.urlopen(req, timeout=200) as r:  # noqa: S310  # nosec B310
+                    data = json.load(r).get("elements", [])
+                if data:
+                    break
+            except Exception as e:  # noqa: BLE001
+                errs.append("%s: %s" % (url.split("/")[2], e))
+        if not data:
+            raise IOError("OpenStreetMap Khmer names: " + ("; ".join(errs) or "no data"))
+        osm = {}
+        for e in data:
+            t, c = e.get("tags", {}), e.get("center")
+            km = t.get("name:km") or (t.get("name") if KHMER.search(t.get("name", "")) else "")
+            if not km or not c:
+                continue
+            en = t.get("name:en") or ("" if KHMER.search(t.get("name", "")) else t.get("name", "")) or t.get("int_name", "")
+            osm.setdefault(t.get("admin_level"), []).append(dict(km=km.strip(), en=_norm(en), x=c["lon"], y=c["lat"]))
+        table = {}
+        for lev, al in OSM_LEVEL.items():
+            if lev not in self.layers or not osm.get(al):
+                continue
+            cands_all, res = osm[al], {}
+            pt = ogr.Geometry(ogr.wkbPoint)
+            claims, left = {}, []          # OSM index -> (similarity, code); units still unmatched
+            for rec, g in self._ogr_units(lev):
+                x0, x1, y0, y1 = g.GetEnvelope()
+                n = _norm(rec["en"])
+                best, bsim = None, -1.0
+                for i, o in enumerate(cands_all):
+                    if x0 <= o["x"] <= x1 and y0 <= o["y"] <= y1:
+                        pt.SetPoint_2D(0, o["x"], o["y"])
+                        if g.Contains(pt):
+                            sm = difflib.SequenceMatcher(None, n, o["en"]).ratio() if n and o["en"] else 0.55
+                            if sm > bsim:
+                                best, bsim = i, sm
+                if best is not None and bsim >= 0.5 and (best not in claims or claims[best][0] < bsim):
+                    if best in claims:
+                        left.append(claims[best][1])
+                    claims[best] = (bsim, rec)
+                else:
+                    left.append(rec)
+            for i, (_, rec) in claims.items():
+                res[rec["code"]] = list(split_km(cands_all[i]["km"]))[::-1]
+            free = [i for i in range(len(cands_all)) if i not in claims]
+            for rec in left:                       # centre outside its polygon: a unique, unused name
+                n = _norm(rec["en"])
+                same = [i for i in free if n and cands_all[i]["en"] == n]
+                units_same = sum(1 for r in self.records(lev) if _norm(r["en"]) == n)
+                if len(same) == 1 and units_same == 1:
+                    res[rec["code"]] = list(split_km(cands_all[same[0]]["km"]))[::-1]
+                    free.remove(same[0])
+            table[str(lev)] = res
+        if not any(table.values()):
+            raise IOError("OpenStreetMap Khmer names: nothing matched")
+        os.makedirs(self.dir, exist_ok=True)
+        with open(self._km_file(), "w", encoding="utf-8") as f:
+            json.dump(table, f, ensure_ascii=False)
+        self._kmt = table
+        self._recs = {}
+        return True
 
     def _is_child(self, rec, parent_code, level):
         if rec["parent"] is not None:
@@ -285,6 +507,37 @@ class VectorAdmin:
 
     def describe(self):
         return ", ".join("L%d: %s (%s)" % (k, os.path.basename(v["path"]), v["layer"]) for k, v in sorted(self.layers.items()))
+
+
+def guess_km_type(level, code, en="", parent_en="", parent_type=""):
+    c = _clean_code(code).lstrip("0")
+    pp = c[:2] if len(c) >= 2 and level > 1 else c
+    if level <= 1:
+        return "រាជធានី" if c == "12" or _norm(en) == "phnompenh" else "ខេត្ត"
+    if level == 2:
+        if pp == "12" or str(en).lower().startswith("khan "):
+            return "ខណ្ឌ"
+        if str(en).lower().startswith("krong ") or (_norm(en) and _norm(en) == _norm(parent_en)):
+            return "ក្រុង"                    # a provincial town shares the province's name
+        return "ស្រុក"
+    if parent_type in ("ខណ្ឌ", "ក្រុង") or pp == "12" or str(en).lower().startswith("sangkat "):
+        return "សង្កាត់"
+    return "ឃុំ"
+
+
+class KhmerNamesTask(QgsTask):
+    """Background OpenStreetMap lookup of Khmer unit names (once; cached)."""
+
+    def __init__(self, backend):
+        super().__init__(tr("Khmer names of administrative units"), can_cancel())
+        self.backend, self.error = backend, ""
+
+    def run(self):
+        try:
+            return self.backend.fetch_khmer(self)
+        except Exception as e:  # noqa: BLE001
+            self.error = str(e)
+            return False
 
 
 def dissolve(geoms, close_deg=0.005, fill_holes=True):
@@ -353,11 +606,14 @@ class CkanAdmin(VectorAdmin):
             url = x["url"]
             fn = os.path.join(self.dir, os.path.basename(url.split("?")[0]) or "boundaries.zip")
             try:
+                if os.path.exists(fn) and fn.lower().endswith(".zip") and not zipfile.is_zipfile(fn):
+                    os.remove(fn)                 # a web page or a cut-off download cached by an older version
                 if not os.path.exists(fn):
                     _download(url, fn)
                 if fn.lower().endswith(".zip"):
-                    sub = os.path.join(self.dir, os.path.splitext(os.path.basename(fn))[0])
-                    if not os.path.isdir(sub):
+                    # "x.gdb.zip" holds "x.gdb/": extract into "x_gdb", not "x.gdb/x.gdb" (a fake .gdb folder)
+                    sub = os.path.join(self.dir, os.path.basename(fn)[:-4].replace(".", "_"))
+                    if not os.path.isdir(sub) or not os.listdir(sub):
                         with zipfile.ZipFile(fn) as z:
                             z.extractall(sub)
             except Exception as e:  # noqa: BLE001
@@ -391,7 +647,7 @@ class GeoBoundariesAdmin(VectorAdmin):
                 got += 1
                 continue
             try:
-                req = urllib.request.Request(web_url(self.src["api"] % (self.iso3), lev), headers=_ua())  # noqa: S310  # nosec B310
+                req = urllib.request.Request(web_url(self.src["api"] % (self.iso3, lev)), headers=_ua())  # noqa: S310  # nosec B310
                 with urllib.request.urlopen(req, timeout=60) as r:  # noqa: S310  # nosec B310
                     meta = json.load(r)
                 if isinstance(meta, list):

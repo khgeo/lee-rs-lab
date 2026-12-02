@@ -862,7 +862,7 @@ class Map:
     @staticmethod
     def addLayer(img, vis=None, name=None):
         """Map.addLayer(img, {"bands": ["red","green","blue"], "min": 0, "max": 0.3}, "True colour")
-        vis keys: bands, min, max, palette (a QGIS colour-ramp name, e.g. RdYlGn, Blues, Viridis)."""
+        vis keys: bands, min, max, palette (a colour-ramp name, e.g. RdYlGn, Blues, Viridis, Spectral_r, or a list of colours as in Earth Engine: ["blue", "white", "green"] or "FF0000,00FF00")."""
         vis = dict(vis or {})
         if "bands" in vis:
             img = img.select(vis["bands"])

@@ -334,12 +334,20 @@ class Classifier:
 
 
 class MinimumDistance(Classifier):
+    """Euclidean distance on standardised bands (z-scores of the training pixels), so bands with large
+    ranges (raw reflectance 0–10 000, elevation) do not outweigh indices (−1…1). max_dist is in std. dev."""
     name = "Minimum Distance"
 
     def __init__(self, max_dist=None):
         self.max_dist = max_dist
 
+    def fit(self, X, y):
+        X = X.astype("float64")
+        self.mu, self.sd = X.mean(0), X.std(0) + 1e-12
+        return super().fit((X - self.mu) / self.sd, y)
+
     def predict(self, X):
+        X = (X.astype("float64") - self.mu) / self.sd
         d = np.sqrt(((X[:, None, :] - self.means[None]) ** 2).sum(2))
         i = d.argmin(1)
         out = self.classes[i]
@@ -462,7 +470,10 @@ class SklearnWrapper(Classifier):
             self.m = make_pipeline(StandardScaler(), SVC(C=self.kw.get("C", 10.0), gamma="scale"))
         else:
             from sklearn.neighbors import KNeighborsClassifier
-            self.m = KNeighborsClassifier(n_neighbors=self.kw.get("k", 5))
+            from sklearn.pipeline import make_pipeline
+            from sklearn.preprocessing import StandardScaler
+            # distances on standardised bands: indices and reflectance count equally
+            self.m = make_pipeline(StandardScaler(), KNeighborsClassifier(n_neighbors=self.kw.get("k", 5)))
         with _threads():
             self.m.fit(X, y)
         return self

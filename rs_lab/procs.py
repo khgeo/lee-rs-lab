@@ -1,5 +1,6 @@
 """Processing jobs (run inside background tasks). Each returns a plain dict of results."""
 import os
+import re
 
 import numpy as np
 from osgeo import gdal, ogr, osr
@@ -130,6 +131,240 @@ def compute_indices(task, path, roles, names, out_dir, custom=None, scale_factor
         results.append(r)
         task.setProgress(100.0 * (j + 1) / len(jobs))
     return dict(results=results)
+
+
+DEM_WORDS = re.compile(r"dem|elev|height|srtm|nasadem|copernicus|alos|dsm|dtm|terrain", re.I)
+
+
+def _box_sum(a, w):
+    """Sum over a w × w moving window (same shape, edges use the part of the window inside)."""
+    r = w // 2
+    p = np.pad(a, ((r + 1, r), (r + 1, r)))
+    c = p.cumsum(0).cumsum(1)
+    return c[w:, w:] - c[:-w, w:] - c[w:, :-w] + c[:-w, :-w]
+
+
+def glcm_texture(a, lo, hi, win=5, levels=32):
+    """Grey-level co-occurrence texture of one band (horizontal + vertical neighbours, symmetric GLCM).
+    Contrast, dissimilarity and homogeneity are linear in the GLCM, so each equals the window mean of the
+    pixel-pair value — exact and fast, no per-pixel matrix. Also the local standard deviation.
+    Returns dict name -> array (NaN where there is no valid pair)."""
+    ok = np.isfinite(a)
+    q = np.clip(np.round((np.where(ok, a, lo) - lo) / max(hi - lo, 1e-12) * (levels - 1)), 0, levels - 1)
+    sums = {k: np.zeros(a.shape) for k in ("con", "dis", "hom")}
+    cnt = np.zeros(a.shape)
+    for d0, d1 in ((0, 1), (1, 0)):
+        h, w = a.shape[0] - d0, a.shape[1] - d1
+        diff = q[:h, :w] - q[d0:, d1:]
+        v = (ok[:h, :w] & ok[d0:, d1:]).astype("float64")
+        for k, f in (("con", diff ** 2), ("dis", np.abs(diff)), ("hom", 1.0 / (1.0 + diff ** 2))):
+            t = np.zeros(a.shape)
+            t[:h, :w] = f * v
+            sums[k] += _box_sum(t, win)
+        t = np.zeros(a.shape)
+        t[:h, :w] = v
+        cnt += _box_sum(t, win)
+    with np.errstate(all="ignore"):
+        out = {"contrast": sums["con"] / cnt, "dissimilarity": sums["dis"] / cnt, "homogeneity": sums["hom"] / cnt}
+        z = np.where(ok, a, 0.0)
+        n = _box_sum(ok.astype("float64"), win)
+        m = _box_sum(z, win) / n
+        out["local std"] = np.sqrt(np.maximum(_box_sum(z * z, win) / n - m * m, 0))
+    for k in out:
+        out[k] = np.where(ok & np.isfinite(out[k]), out[k], np.nan)
+    return out
+
+
+def _scale_of(info):
+    if info.meta.get("RSLAB_PRODUCT") == "raw":
+        return float(info.meta.get("RSLAB_SCALE", 1.0)), float(info.meta.get("RSLAB_OFFSET", 0.0))
+    return 1.0, 0.0
+
+
+def stack_features(task, path, roles, names, out_dir, custom=None, scale_factor=1.0, offset=0.0,
+                   extras=None, name="feature_stack", texture=None, dates=None, slope=True):
+    """One new image for classification, on the grid of `path`:
+      • the original bands (raw DN → reflectance when a scale is given; band roles kept)
+      • spectral indices (+ your own formula)
+      • texture of one band: GLCM contrast, dissimilarity, homogeneity, local std  — texture=(band, window)
+      • other dates of the same area: their indices + ΔNDVI (date − this image)       — dates=[(path, label)]
+      • extra layers resampled to the grid (bilinear)                                  — extras=[(path, label)]
+          Sentinel-1 (VV/VH roles) → VV, VH, VH−VV (dB) and RVI; a DEM (one band, name like DEM / elevation)
+          → elevation + slope (degrees) when slope=True; anything else → all its bands."""
+    info = rio.RasterInfo(path)
+    jobs = [(n, catalog.INDICES[n][0]) for n in names]
+    if custom and custom[1].strip():
+        jobs.append((custom[0] or "custom", custom[1]))
+
+    def usable(rl, fm, allow_bn=True):
+        need = roles_needed(fm)
+        miss = [r for r in need if (not _isbn(r) or not allow_bn) and r not in rl and
+                not (r in ("vv_lin", "vh_lin") and r[:2] in rl)]
+        return need, miss
+    ok_jobs, skipped = [], []
+    for n, fm in jobs:
+        need, miss = usable(roles, fm)
+        (skipped.append("%s (%s)" % (n, ", ".join(miss))) if miss else ok_jobs.append((n, fm, need)))
+    tmp = os.path.join(out_dir, "_align")
+    os.makedirs(tmp, exist_ok=True)
+    unscaled = {"vv", "vh", "tir"}
+    band_role = {v: k for k, v in roles.items()}
+    descs = []
+    for b, d in enumerate(info.descs, 1):          # write the roles into the names, so the stack keeps them
+        r = band_role.get(b)
+        descs.append(d if (not r or catalog.role_from_desc(d) == r) else "%s | %s |" % (d.split("|")[0].strip(), r))
+    descs += ["%s (index)" % n for n, _, _ in ok_jobs]
+    plan = []                                   # (kind, payload) per extra band, in order of descs
+    # texture
+    tex_lo = tex_hi = None
+    if texture and texture[0]:
+        tb, tw = int(texture[0]), int(texture[1] or 5) | 1
+        sm = rio.sample_pixels(path, [tb], 40000)[:, 0]
+        if band_role.get(tb) not in unscaled and (scale_factor != 1.0 or offset != 0.0):
+            sm = sm * scale_factor + offset
+        if sm.size:
+            tex_lo, tex_hi = float(np.percentile(sm, 1)), float(np.percentile(sm, 99))
+            tl = band_role.get(tb) or "b%d" % tb
+            for k in ("contrast", "dissimilarity", "homogeneity", "local std"):
+                descs.append("%s %s %dx%d (texture)" % (tl, k, tw, tw))
+            plan.append(("texture", (tb, tw)))
+    # other dates
+    for dp, lab in dates or []:
+        di = rio.RasterInfo(dp)
+        a_path = _align(dp, info, tmp, "bilinear")
+        dsc, doff = _scale_of(di)
+        djobs = []
+        for n, fm, _ in ok_jobs:
+            need, miss = usable(di.roles, fm, allow_bn=False)
+            if not miss:
+                djobs.append((n, fm, need))
+                descs.append("%s %s (date)" % (n, lab))
+        if any(n == "NDVI" for n, _, _ in djobs) and any(n == "NDVI" for n, _, _ in ok_jobs):
+            descs.append("ΔNDVI %s (change)" % lab)
+        if djobs:
+            plan.append(("date", (a_path, di.roles, dsc, doff, djobs)))
+        else:
+            skipped.append("%s (no red / nir…)" % lab)
+    # extra layers
+    for xp, lab in extras or []:
+        xi = rio.RasterInfo(xp)
+        a_path = _align(xp, info, tmp, "bilinear")
+        if "vv" in xi.roles and "vh" in xi.roles:
+            vv, vh = xi.roles["vv"], xi.roles["vh"]
+            descs += ["VV dB (SAR)", "VH dB (SAR)", "VH−VV dB (SAR)", "RVI (SAR)"]
+            plan.append(("sar", (a_path, vv, vh)))
+        elif xi.count == 1 and (DEM_WORDS.search(lab) or DEM_WORDS.search(xi.descs[0])):
+            descs.append("elevation (terrain)")
+            plan.append(("band", (a_path, 1)))
+            if slope:
+                sp = os.path.join(tmp, "slope_%d.tif" % abs(hash(xp)))
+                srs = osr.SpatialReference(wkt=xi.wkt) if xi.wkt else None
+                gdal.DEMProcessing(sp, xp, "slope", computeEdges=True,
+                                   scale=111120.0 if srs is not None and srs.IsGeographic() else 1.0)
+                descs.append("slope ° (terrain)")
+                plan.append(("band", (_align(sp, info, tmp, "bilinear"), 1)))
+        else:
+            for b in range(1, xi.count + 1):
+                descs.append("%s (layer)" % (lab if xi.count == 1 else "%s b%d" % (lab, b)))
+                plan.append(("band", (a_path, b)))
+    if len(descs) == info.count:
+        raise ValueError("Nothing to add: " + ("; ".join(skipped) or "tick an index, texture, date or layer"))
+    md = dict(info.meta)
+    scaled = scale_factor != 1.0 or offset != 0.0
+    if scaled and md.get("RSLAB_PRODUCT") == "raw":
+        md["RSLAB_PRODUCT"] = "reflectance"
+        md["RSLAB_SCALE"], md["RSLAB_OFFSET"] = "1.0", "0.0"
+    md["RSLAB_FEATURES"] = ", ".join(d.rsplit(" (", 1)[0] for d in descs[info.count:])
+    p = _out(out_dir, name)
+    ds = rio.create_like(p, info, len(descs), gdal.GDT_Float32, -9999.0, descs)
+    ds.SetMetadata(md)
+
+    def put(j, a, win):
+        ds.GetRasterBand(j).WriteArray(np.where(np.isfinite(a), a, -9999.0).astype("float32"), win[0], win[1])
+
+    def index_vals(fm, need, getter):
+        vals = {}
+        for r in need:
+            if _isbn(r):
+                vals[r] = getter(int(r[1:]))
+            elif r in ("vv_lin", "vh_lin"):
+                vals[r] = R.db_to_linear(getter(r[:2]))
+            else:
+                vals[r] = getter(r)
+        with np.errstate(all="ignore"):
+            res = R.band_math(fm, vals)
+        return res
+    blocks = list(rio.iter_blocks(info))
+    for k, win in enumerate(blocks):
+        if task.isCanceled():
+            ds = None
+            return None
+        bands = {}
+        for b in range(1, info.count + 1):
+            a = rio.read_band(path, b, win)
+            if scaled and band_role.get(b) not in unscaled:
+                a = a * scale_factor + offset
+            bands[b] = a
+            put(b, a, win)
+        j = info.count
+        ndvi1 = None
+        for n, fm, need in ok_jobs:
+            j += 1
+            res = index_vals(fm, need, lambda r: bands[r if isinstance(r, int) else roles[r]])
+            if np.ndim(res) == 0:
+                res = np.full((win[3], win[2]), float(res))
+            if n == "NDVI":
+                ndvi1 = res
+            put(j, res, win)
+        for kind, pl in plan:
+            if kind == "texture":
+                tb, tw = pl
+                r = tw // 2 + 1
+                y0, y1 = max(0, win[1] - r), min(info.ysize, win[1] + win[3] + r)
+                a = rio.read_band(path, tb, (0, y0, info.xsize, y1 - y0))
+                if scaled and band_role.get(tb) not in unscaled:
+                    a = a * scale_factor + offset
+                t = glcm_texture(a, tex_lo, tex_hi, tw)
+                for key in ("contrast", "dissimilarity", "homogeneity", "local std"):
+                    j += 1
+                    put(j, t[key][win[1] - y0: win[1] - y0 + win[3]], win)
+            elif kind == "date":
+                a_path, droles, dsc, doff, djobs = pl
+                cache = {}
+
+                def get(r, a_path=a_path, droles=droles, dsc=dsc, doff=doff, cache=cache):
+                    if r not in cache:
+                        a = rio.read_band(a_path, droles[r], win)
+                        cache[r] = a if r in unscaled else a * dsc + doff
+                    return cache[r]
+                nd2 = None
+                for n, fm, need in djobs:
+                    j += 1
+                    res = index_vals(fm, need, get)
+                    if n == "NDVI":
+                        nd2 = res
+                    put(j, res, win)
+                if nd2 is not None and ndvi1 is not None:
+                    j += 1
+                    put(j, nd2 - ndvi1, win)
+            elif kind == "sar":
+                a_path, vv, vh = pl
+                a_vv, a_vh = rio.read_band(a_path, vv, win), rio.read_band(a_path, vh, win)
+                lv, lh = R.db_to_linear(a_vv), R.db_to_linear(a_vh)
+                with np.errstate(all="ignore"):
+                    for arr in (a_vv, a_vh, a_vh - a_vv, 4 * lh / (lv + lh)):
+                        j += 1
+                        put(j, arr, win)
+            else:
+                a_path, b = pl
+                j += 1
+                put(j, rio.read_band(a_path, b, win), win)
+        task.setProgress(100.0 * (k + 1) / len(blocks))
+    ds.FlushCache()
+    ds = None
+    added = [d.rsplit(" (", 1)[0] for d in descs[info.count:]]
+    return dict(path=p, n_orig=info.count, added=added, indices=[n for n, _, _ in ok_jobs], skipped=skipped,
+                bands=descs)
 
 
 # ------------------------------------------------------------------ filters, PCA
